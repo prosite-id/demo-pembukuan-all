@@ -8,10 +8,27 @@
     body { font-family: system-ui, sans-serif; margin: 2rem auto; max-width: 720px; padding: 0 1rem; color: #1f2937; }
     h1 { margin-bottom: 0.25rem; }
     p { color: #4b5563; }
+    .kartu { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 1rem; margin-top: 1.5rem; }
+    .kartu div { border: 1px solid #e5e7eb; border-radius: 8px; padding: 1rem; }
+    .kartu span { display: block; color: #6b7280; font-size: 0.85rem; }
+    .kartu strong { font-size: 1.25rem; }
   </style>
 </head>
 <body>
   <h1>Website Pembukuan</h1>
-  <p>Kerangka awal siap dikembangkan.</p>
+  <p>Beranda &middot; Ringkasan pembukuan</p>
+  <div class="kartu" id="ringkasan">
+    <div><span>Pemasukan</span><strong id="pemasukan">-</strong></div>
+    <div><span>Pengeluaran</span><strong id="pengeluaran">-</strong></div>
+    <div><span>Saldo</span><strong id="saldo">-</strong></div>
+    <div><span>Jumlah transaksi</span><strong id="jumlah_transaksi">-</strong></div>
+  </div>
+  <script>
+    const rp = n => 'Rp ' + n.toLocaleString('id-ID');
+    fetch('/api/ringkasan').then(r => r.json()).then(d => {
+      for (const k of ['pemasukan', 'pengeluaran', 'saldo']) document.getElementById(k).textContent = rp(d[k]);
+      document.getElementById('jumlah_transaksi').textContent = d.jumlah_transaksi;
+    }).catch(() => {});
+  </script>
 </body>
 </html>
