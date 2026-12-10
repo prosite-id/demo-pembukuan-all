@@ -17,7 +17,7 @@ const SchemaVersion = 1
 // sehingga penjumlahan debit/kredit per jurnal tidak mungkin meluap.
 // Handler HTTP tetap harus membatasi body dengan http.MaxBytesReader.
 const (
-	MaxNilai             int64 = 1_000_000_000_000_000 // 1e15 rupiah per baris
+	MaxNilai             int64 = 1e15 // rupiah per baris
 	MaxBarisPerJurnal          = 100
 	MaxAkun                    = 1000
 	MaxJurnal                  = 100000
@@ -112,7 +112,11 @@ func validTeks(s string, maks int) bool {
 	if !utf8.ValidString(s) || utf8.RuneCountInString(s) > maks {
 		return false
 	}
-	return !strings.ContainsFunc(s, unicode.IsControl)
+	// Tolak karakter kontrol (Cc) dan format (Cf, mis. bidi/zero-width) agar teks
+	// tidak bisa tampak identik dengan teks lain.
+	return !strings.ContainsFunc(s, func(r rune) bool {
+		return unicode.IsControl(r) || unicode.Is(unicode.Cf, r)
+	})
 }
 
 // Validate memeriksa kelengkapan dan batas field akun.

@@ -75,6 +75,9 @@ func TestBasisInvalid(t *testing.T) {
 		"kode baris kosong":      {func(b *Basis) { b.Jurnal[0].Baris[0].KodeAkun = "" }, "kode akun pada baris wajib"},
 		"nama terlalu panjang":   {func(b *Basis) { b.Akun[0].Nama = strings.Repeat("n", MaxPanjangNama+1) }, "nama tidak valid"},
 		"nama kontrol":           {func(b *Basis) { b.Akun[0].Nama = "Kas\n" }, "nama tidak valid"},
+		"nama bidi":              {func(b *Basis) { b.Akun[0].Nama = "Kas‮" }, "nama tidak valid"},
+		"nama zero-width":        {func(b *Basis) { b.Akun[0].Nama = "Ka​s" }, "nama tidak valid"},
+		"keterangan bidi":        {func(b *Basis) { b.Jurnal[0].Keterangan = "a‮b" }, "keterangan tidak valid"},
 		"id jurnal kosong":       {func(b *Basis) { b.Jurnal[0].ID = "" }, "id jurnal wajib"},
 		"id jurnal spasi tepi":   {func(b *Basis) { b.Jurnal[0].ID = " J-001" }, "tidak valid"},
 		"id jurnal terlalu long": {func(b *Basis) { b.Jurnal[0].ID = strings.Repeat("j", MaxPanjangKode+1) }, "tidak valid"},
@@ -123,6 +126,32 @@ func TestJurnalLuapanDitolak(t *testing.T) {
 	b.Jurnal[0].Baris = baris
 	if err := b.Validate(); err == nil {
 		t.Fatal("jurnal dengan nilai meluap harus ditolak")
+	}
+}
+
+// Menjaga invarian yang membuat penjumlahan tidak mungkin meluap.
+func TestMaxNilaiTidakMeluap(t *testing.T) {
+	if MaxNilai != 1_000_000_000_000_000 {
+		t.Fatalf("MaxNilai harus 1e15, got %d", MaxNilai)
+	}
+	if MaxNilai > math.MaxInt64/MaxBarisPerJurnal {
+		t.Fatalf("MaxNilai*MaxBarisPerJurnal melebihi MaxInt64")
+	}
+}
+
+// 19 baris debit 1e18 + 1 kredit 553255926290448384 meluap menjadi seimbang
+// pada int64 bila nilai per baris tidak dibatasi.
+func TestJurnalLuapan19Baris(t *testing.T) {
+	b := basisContoh()
+	baris := make([]BarisJurnal, 0, 20)
+	for i := 0; i < 19; i++ {
+		baris = append(baris, BarisJurnal{KodeAkun: "1-100", Debit: 1_000_000_000_000_000_000})
+	}
+	baris = append(baris, BarisJurnal{KodeAkun: "4-100", Kredit: 553255926290448384})
+	b.Jurnal[0].Baris = baris
+	err := b.Validate()
+	if err == nil || !strings.Contains(err.Error(), "melebihi batas") {
+		t.Fatalf("expected 'melebihi batas', got %v", err)
 	}
 }
 
