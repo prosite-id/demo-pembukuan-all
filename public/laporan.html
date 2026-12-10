@@ -1,0 +1,52 @@
+<!doctype html>
+<html lang="id">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Laporan - Website Pembukuan</title>
+  <link rel="stylesheet" href="/style.css" />
+</head>
+<body>
+  <aside class="sidebar">
+    <div class="brand">Website Pembukuan</div>
+    <nav aria-label="Menu utama">
+      <a href="/">Dasbor</a>
+      <a href="/transaksi.html">Transaksi</a>
+      <a href="/akun.html">Akun</a>
+      <a href="/laporan.html" aria-current="page">Laporan</a>
+      <a href="/kontak.html">Kontak</a>
+      <a href="/pengaturan.html">Pengaturan</a>
+    </nav>
+  </aside>
+  <main>
+    <header>
+      <div>
+        <h1>Laporan</h1>
+        <p class="sub">Laporan keuangan per periode</p>
+      </div>
+      <input type="month" value="2026-12" aria-label="Periode" />
+    </header>
+
+    <section class="panel">
+      <ul class="report-list">
+        <li>
+          <div><strong>Laba Rugi</strong><p>Pendapatan dan beban selama periode terpilih.</p></div>
+          <button class="btn" type="button">Lihat</button>
+        </li>
+        <li>
+          <div><strong>Neraca</strong><p>Posisi aset, kewajiban, dan ekuitas.</p></div>
+          <button class="btn" type="button">Lihat</button>
+        </li>
+        <li>
+          <div><strong>Arus Kas</strong><p>Kas masuk dan keluar berdasarkan aktivitas.</p></div>
+          <button class="btn" type="button">Lihat</button>
+        </li>
+        <li>
+          <div><strong>Buku Besar</strong><p>Rincian mutasi per akun.</p></div>
+          <button class="btn" type="button">Lihat</button>
+        </li>
+      </ul>
+    </section>
+  </main>
+</body>
+</html>

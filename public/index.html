@@ -3,15 +3,48 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>Website Pembukuan</title>
-  <style>
-    body { font-family: system-ui, sans-serif; margin: 2rem auto; max-width: 720px; padding: 0 1rem; color: #1f2937; }
-    h1 { margin-bottom: 0.25rem; }
-    p { color: #4b5563; }
-  </style>
+  <title>Dasbor - Website Pembukuan</title>
+  <link rel="stylesheet" href="/style.css" />
 </head>
 <body>
-  <h1>Website Pembukuan</h1>
-  <p>Kerangka awal siap dikembangkan.</p>
+  <aside class="sidebar">
+    <div class="brand">Website Pembukuan</div>
+    <nav aria-label="Menu utama">
+      <a href="/" aria-current="page">Dasbor</a>
+      <a href="/transaksi.html">Transaksi</a>
+      <a href="/akun.html">Akun</a>
+      <a href="/laporan.html">Laporan</a>
+      <a href="/kontak.html">Kontak</a>
+      <a href="/pengaturan.html">Pengaturan</a>
+    </nav>
+  </aside>
+  <main>
+    <header>
+      <div>
+        <h1>Dasbor</h1>
+        <p class="sub">Ringkasan keuangan PT. Gotong Royong</p>
+      </div>
+      <a class="btn" href="/transaksi.html">Catat transaksi</a>
+    </header>
+
+    <section class="cards" aria-label="Ringkasan">
+      <div class="card"><div class="label">Saldo kas</div><div class="value">Rp 125.400.000</div></div>
+      <div class="card"><div class="label">Pemasukan bulan ini</div><div class="value in">Rp 48.200.000</div></div>
+      <div class="card"><div class="label">Pengeluaran bulan ini</div><div class="value out">Rp 31.750.000</div></div>
+      <div class="card"><div class="label">Laba bersih</div><div class="value">Rp 16.450.000</div></div>
+    </section>
+
+    <section class="panel">
+      <h2>Transaksi terbaru</h2>
+      <table>
+        <thead><tr><th>Tanggal</th><th>Keterangan</th><th>Akun</th><th class="num">Jumlah</th></tr></thead>
+        <tbody>
+          <tr><td>2026-12-08</td><td>Penjualan jasa konsultasi</td><td>Pendapatan Jasa</td><td class="num in">+ Rp 12.000.000</td></tr>
+          <tr><td>2026-12-07</td><td>Pembayaran sewa kantor</td><td>Beban Sewa</td><td class="num out">- Rp 7.500.000</td></tr>
+          <tr><td>2026-12-05</td><td>Pembelian alat tulis</td><td>Beban Operasional</td><td class="num out">- Rp 850.000</td></tr>
+        </tbody>
+      </table>
+    </section>
+  </main>
 </body>
 </html>

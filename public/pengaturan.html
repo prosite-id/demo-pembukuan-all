@@ -1,0 +1,55 @@
+<!doctype html>
+<html lang="id">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Pengaturan - Website Pembukuan</title>
+  <link rel="stylesheet" href="/style.css" />
+</head>
+<body>
+  <aside class="sidebar">
+    <div class="brand">Website Pembukuan</div>
+    <nav aria-label="Menu utama">
+      <a href="/">Dasbor</a>
+      <a href="/transaksi.html">Transaksi</a>
+      <a href="/akun.html">Akun</a>
+      <a href="/laporan.html">Laporan</a>
+      <a href="/kontak.html">Kontak</a>
+      <a href="/pengaturan.html" aria-current="page">Pengaturan</a>
+    </nav>
+  </aside>
+  <main>
+    <header>
+      <div>
+        <h1>Pengaturan</h1>
+        <p class="sub">Profil perusahaan dan preferensi pembukuan</p>
+      </div>
+    </header>
+
+    <section class="panel">
+      <h2>Profil perusahaan</h2>
+      <form class="stack">
+        <label>Nama perusahaan
+          <input type="text" name="nama" value="PT. Gotong Royong" />
+        </label>
+        <label>NPWP
+          <input type="text" name="npwp" placeholder="00.000.000.0-000.000" />
+        </label>
+        <label>Awal tahun buku
+          <select name="tahun_buku">
+            <option>Januari</option>
+            <option>Juli</option>
+            <option>Oktober</option>
+          </select>
+        </label>
+        <label>Mata uang
+          <select name="mata_uang">
+            <option>IDR - Rupiah</option>
+          </select>
+        </label>
+        <div><button class="btn" type="submit">Simpan</button></div>
+      </form>
+    </section>
+  </main>
+</body>
+</html>

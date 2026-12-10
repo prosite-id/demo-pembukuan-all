@@ -1,0 +1,53 @@
+<!doctype html>
+<html lang="id">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Transaksi - Website Pembukuan</title>
+  <link rel="stylesheet" href="/style.css" />
+</head>
+<body>
+  <aside class="sidebar">
+    <div class="brand">Website Pembukuan</div>
+    <nav aria-label="Menu utama">
+      <a href="/">Dasbor</a>
+      <a href="/transaksi.html" aria-current="page">Transaksi</a>
+      <a href="/akun.html">Akun</a>
+      <a href="/laporan.html">Laporan</a>
+      <a href="/kontak.html">Kontak</a>
+      <a href="/pengaturan.html">Pengaturan</a>
+    </nav>
+  </aside>
+  <main>
+    <header>
+      <div>
+        <h1>Transaksi</h1>
+        <p class="sub">Daftar pemasukan dan pengeluaran</p>
+      </div>
+      <button class="btn" type="button">Tambah transaksi</button>
+    </header>
+
+    <div class="toolbar">
+      <input type="search" placeholder="Cari keterangan" aria-label="Cari keterangan" />
+      <select aria-label="Jenis transaksi">
+        <option>Semua jenis</option>
+        <option>Pemasukan</option>
+        <option>Pengeluaran</option>
+      </select>
+      <input type="month" value="2026-12" aria-label="Bulan" />
+    </div>
+
+    <section class="panel">
+      <table>
+        <thead><tr><th>Tanggal</th><th>Keterangan</th><th>Akun</th><th>Kontak</th><th class="num">Jumlah</th></tr></thead>
+        <tbody>
+          <tr><td>2026-12-08</td><td>Penjualan jasa konsultasi</td><td>Pendapatan Jasa</td><td>CV Maju Jaya</td><td class="num in">+ Rp 12.000.000</td></tr>
+          <tr><td>2026-12-07</td><td>Pembayaran sewa kantor</td><td>Beban Sewa</td><td>PT Graha Prima</td><td class="num out">- Rp 7.500.000</td></tr>
+          <tr><td>2026-12-05</td><td>Pembelian alat tulis</td><td>Beban Operasional</td><td>Toko Sinar</td><td class="num out">- Rp 850.000</td></tr>
+          <tr><td>2026-12-03</td><td>Pelunasan faktur INV-0042</td><td>Piutang Usaha</td><td>CV Maju Jaya</td><td class="num in">+ Rp 20.000.000</td></tr>
+        </tbody>
+      </table>
+    </section>
+  </main>
+</body>
+</html>

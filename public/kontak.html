@@ -1,0 +1,51 @@
+<!doctype html>
+<html lang="id">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Kontak - Website Pembukuan</title>
+  <link rel="stylesheet" href="/style.css" />
+</head>
+<body>
+  <aside class="sidebar">
+    <div class="brand">Website Pembukuan</div>
+    <nav aria-label="Menu utama">
+      <a href="/">Dasbor</a>
+      <a href="/transaksi.html">Transaksi</a>
+      <a href="/akun.html">Akun</a>
+      <a href="/laporan.html">Laporan</a>
+      <a href="/kontak.html" aria-current="page">Kontak</a>
+      <a href="/pengaturan.html">Pengaturan</a>
+    </nav>
+  </aside>
+  <main>
+    <header>
+      <div>
+        <h1>Kontak</h1>
+        <p class="sub">Pelanggan dan pemasok</p>
+      </div>
+      <button class="btn" type="button">Tambah kontak</button>
+    </header>
+
+    <div class="toolbar">
+      <input type="search" placeholder="Cari nama kontak" aria-label="Cari nama kontak" />
+      <select aria-label="Tipe kontak">
+        <option>Semua tipe</option>
+        <option>Pelanggan</option>
+        <option>Pemasok</option>
+      </select>
+    </div>
+
+    <section class="panel">
+      <table>
+        <thead><tr><th>Nama</th><th>Tipe</th><th>Telepon</th><th class="num">Saldo</th></tr></thead>
+        <tbody>
+          <tr><td>CV Maju Jaya</td><td>Pelanggan</td><td>021-5550101</td><td class="num in">Rp 18.000.000</td></tr>
+          <tr><td>PT Graha Prima</td><td>Pemasok</td><td>021-5550102</td><td class="num">Rp 0</td></tr>
+          <tr><td>Toko Sinar</td><td>Pemasok</td><td>021-5550103</td><td class="num out">Rp 9.300.000</td></tr>
+        </tbody>
+      </table>
+    </section>
+  </main>
+</body>
+</html>
