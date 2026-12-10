@@ -2,11 +2,13 @@ package main
 
 import (
 	"encoding/hex"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -370,6 +372,140 @@ func TestTrustProxyUsesForwardedIP(t *testing.T) {
 	a.trustProxy = false
 	if got := a.clientIP(req); got != "10.0.0.1" {
 		t.Fatalf("got %s", got)
+	}
+}
+
+func TestConcurrentLoginCannotExceedEmailLimit(t *testing.T) {
+	a := newMemoryAuthService()
+	h := newMuxWith(a)
+	post(h, "/api/auth/register", regBody)
+
+	const n = loginIPLimit - 1 // di bawah batas per IP agar yang diuji hanya kunci per email
+	codes := make(chan int, n)
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	for i := 0; i < n; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			codes <- post(h, "/api/auth/login", `{"email":"budi@example.com","password":"salah-salah"}`).Code
+		}()
+	}
+	close(start)
+	wg.Wait()
+	close(codes)
+	got := map[int]int{}
+	for c := range codes {
+		got[c]++
+	}
+	if got[http.StatusUnauthorized] != loginFailLimit || got[http.StatusTooManyRequests] != n-loginFailLimit {
+		t.Fatalf("hasil login serentak: %v", got)
+	}
+}
+
+func TestSuccessfulLoginResetsEmailCounter(t *testing.T) {
+	h := newMux()
+	post(h, "/api/auth/register", regBody)
+	good := `{"email":"budi@example.com","password":"rahasia123"}`
+	for i := 0; i < loginFailLimit+3; i++ {
+		if rec := post(h, "/api/auth/login", good); rec.Code != http.StatusOK {
+			t.Fatalf("login sah ke-%d: %d", i, rec.Code)
+		}
+	}
+}
+
+func TestIPv6GroupedBy64(t *testing.T) {
+	a := newMemoryAuthService()
+	req := httptest.NewRequest(http.MethodPost, "/", nil)
+	req.RemoteAddr = "[2001:db8:1:2:aaaa::1]:80"
+	k1 := a.clientIP(req)
+	req.RemoteAddr = "[2001:db8:1:2:bbbb::9]:80"
+	k2 := a.clientIP(req)
+	req.RemoteAddr = "[2001:db8:1:3::1]:80"
+	k3 := a.clientIP(req)
+	if k1 != k2 || k1 == k3 {
+		t.Fatalf("pengelompokan /64 salah: %s %s %s", k1, k2, k3)
+	}
+}
+
+func postFrom(h http.Handler, remote, path, body string) *httptest.ResponseRecorder {
+	req := httptest.NewRequest(http.MethodPost, path, strings.NewReader(body))
+	req.Header.Set("Content-Type", "application/json")
+	req.RemoteAddr = remote
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	return rec
+}
+
+func TestRegisterGlobalRateLimit(t *testing.T) {
+	h := newMux()
+	for i := 0; i < registerGlobalLimit; i++ {
+		postFrom(h, fmt.Sprintf("10.0.%d.%d:1", i/200, i%200), "/api/auth/register", `{`)
+	}
+	if rec := postFrom(h, "10.9.9.9:1", "/api/auth/register", `{`); rec.Code != http.StatusTooManyRequests {
+		t.Fatalf("want 429 dari batas global, got %d", rec.Code)
+	}
+}
+
+func TestRegisterStopsAtMaxUsers(t *testing.T) {
+	a := newMemoryAuthService()
+	a.maxUsers = 1
+	h := newMuxWith(a)
+	if rec := post(h, "/api/auth/register", regBody); rec.Code != http.StatusCreated {
+		t.Fatalf("pertama: %d", rec.Code)
+	}
+	if rec := post(h, "/api/auth/register", `{"email":"lain@example.com","password":"rahasia123"}`); rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("want 503, got %d", rec.Code)
+	}
+}
+
+func TestRateLimiterMapIsBounded(t *testing.T) {
+	now := time.Now()
+	l := newRateLimiter(1, time.Minute, func() time.Time { return now })
+	l.maxKeys = 3
+	for _, k := range []string{"a", "b", "c"} {
+		if !l.allow(k) {
+			t.Fatalf("kunci %s harus diterima", k)
+		}
+	}
+	if l.allow("d") {
+		t.Fatal("kunci baru harus ditolak saat map penuh")
+	}
+	if len(l.hits) != 3 {
+		t.Fatalf("map tumbuh: %d", len(l.hits))
+	}
+	now = now.Add(2 * time.Minute) // semua kedaluwarsa, ruang kembali tersedia
+	if !l.allow("d") {
+		t.Fatal("kunci baru harus diterima setelah pembersihan")
+	}
+}
+
+func TestPasswordLengthCountsCharacters(t *testing.T) {
+	h := newMux()
+	ok := `{"email":"a@example.com","password":"` + strings.Repeat("é", 128) + `"}`
+	if rec := post(h, "/api/auth/register", ok); rec.Code != http.StatusCreated {
+		t.Fatalf("128 karakter multibyte: %d", rec.Code)
+	}
+	long := `{"email":"b@example.com","password":"` + strings.Repeat("é", 129) + `"}`
+	if rec := post(h, "/api/auth/register", long); rec.Code != http.StatusBadRequest {
+		t.Fatalf("129 karakter: %d", rec.Code)
+	}
+}
+
+func TestPersistLeavesNoTempFile(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "auth.json")
+	a, err := newAuthService(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	post(newMuxWith(a), "/api/auth/register", regBody)
+	if _, err := os.Stat(path + ".tmp"); !os.IsNotExist(err) {
+		t.Fatalf("berkas sementara tersisa: %v", err)
+	}
+	b, err := os.ReadFile(path)
+	if err != nil || !strings.Contains(string(b), "budi@example.com") {
+		t.Fatalf("auth.json tidak berisi pengguna: %v %s", err, b)
 	}
 }
 

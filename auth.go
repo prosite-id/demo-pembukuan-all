@@ -37,10 +37,13 @@ const (
 	maxEmailLen        = 254
 	maxBodyBytes       = 16 << 10
 
-	loginIPLimit    = 30 // percobaan login per IP per menit
-	loginFailLimit  = 5  // login gagal per email per 15 menit sebelum dikunci sementara
-	registerLimit   = 10 // pendaftaran per IP per jam
-	hashWaitDefault = 5 * time.Second
+	loginIPLimit        = 30  // percobaan login per IP per menit
+	loginFailLimit      = 5   // percobaan login per email per 15 menit (direset saat berhasil)
+	registerLimit       = 10  // pendaftaran per IP per jam
+	registerGlobalLimit = 100 // pendaftaran seluruh IP per jam
+	maxUsers            = 10000
+	maxLimiterKeys      = 10000 // batas kunci per limiter; kunci baru ditolak bila penuh
+	hashWaitDefault     = 5 * time.Second
 )
 
 // pbkdf2Iterations dapat diturunkan di test agar cepat; nilainya disimpan di dalam hash.
@@ -65,20 +68,24 @@ type authData struct {
 
 // rateLimiter menghitung kejadian per kunci dalam jendela waktu geser.
 type rateLimiter struct {
-	mu     sync.Mutex
-	limit  int
-	window time.Duration
-	hits   map[string][]time.Time
-	now    func() time.Time
+	mu      sync.Mutex
+	limit   int
+	window  time.Duration
+	maxKeys int
+	hits    map[string][]time.Time
+	now     func() time.Time
+	swept   time.Time
 }
 
 func newRateLimiter(limit int, window time.Duration, now func() time.Time) *rateLimiter {
-	return &rateLimiter{limit: limit, window: window, hits: map[string][]time.Time{}, now: now}
+	return &rateLimiter{limit: limit, window: window, maxKeys: maxLimiterKeys, hits: map[string][]time.Time{}, now: now}
 }
 
 func (l *rateLimiter) pruneLocked(key string) []time.Time {
 	now := l.now()
-	if len(l.hits) > 10000 {
+	// bila map penuh, bersihkan kunci kedaluwarsa paling sering sekali per detik
+	if len(l.hits) >= l.maxKeys && now.Sub(l.swept) >= time.Second {
+		l.swept = now
 		for k := range l.hits {
 			l.pruneKeyLocked(k, now)
 		}
@@ -101,7 +108,8 @@ func (l *rateLimiter) pruneKeyLocked(key string, now time.Time) []time.Time {
 	return h
 }
 
-// allow mencatat satu kejadian; false bila batas sudah tercapai.
+// allow mencatat satu kejadian secara atomik; false bila batas sudah tercapai atau
+// map penuh dan kunci belum dikenal (gagal tertutup).
 func (l *rateLimiter) allow(key string) bool {
 	l.mu.Lock()
 	defer l.mu.Unlock()
@@ -109,20 +117,11 @@ func (l *rateLimiter) allow(key string) bool {
 	if len(h) >= l.limit {
 		return false
 	}
+	if h == nil && len(l.hits) >= l.maxKeys {
+		return false
+	}
 	l.hits[key] = append(h, l.now())
 	return true
-}
-
-func (l *rateLimiter) blocked(key string) bool {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	return len(l.pruneLocked(key)) >= l.limit
-}
-
-func (l *rateLimiter) record(key string) {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	l.hits[key] = append(l.pruneLocked(key), l.now())
 }
 
 func (l *rateLimiter) reset(key string) {
@@ -138,9 +137,12 @@ type authService struct {
 	data authData
 	now  func() time.Time
 
-	loginIP    *rateLimiter
-	loginFail  *rateLimiter
-	registerIP *rateLimiter
+	loginIP     *rateLimiter
+	loginFail   *rateLimiter
+	registerIP  *rateLimiter
+	registerAll *rateLimiter // semua IP; kunci tunggal
+
+	maxUsers int
 
 	hashSem  chan struct{} // membatasi hashing PBKDF2 yang berjalan bersamaan
 	hashWait time.Duration
@@ -150,12 +152,13 @@ type authService struct {
 }
 
 func newMemoryAuthService() *authService {
-	s := &authService{now: time.Now, hashWait: hashWaitDefault}
+	s := &authService{now: time.Now, hashWait: hashWaitDefault, maxUsers: maxUsers}
 	s.data = authData{Users: map[string]userRec{}, Sessions: map[string]sessionRec{}}
 	now := func() time.Time { return s.now() }
 	s.loginIP = newRateLimiter(loginIPLimit, time.Minute, now)
 	s.loginFail = newRateLimiter(loginFailLimit, 15*time.Minute, now)
 	s.registerIP = newRateLimiter(registerLimit, time.Hour, now)
+	s.registerAll = newRateLimiter(registerGlobalLimit, time.Hour, now)
 	s.hashSem = make(chan struct{}, runtime.NumCPU())
 	return s
 }
@@ -217,7 +220,11 @@ func openAuthService(dir string) (*authService, error) {
 		strict bool
 	}{{dir, false}, {filepath.Join(os.TempDir(), "pembukuan-data"), true}}
 	for _, c := range candidates {
-		if c.dir == "" || ensureDir(c.dir, c.strict) != nil {
+		if c.dir == "" {
+			continue
+		}
+		if err := ensureDir(c.dir, c.strict); err != nil {
+			log.Printf("auth: direktori %s tidak dipakai: %v", c.dir, err)
 			continue
 		}
 		s, err := newAuthService(filepath.Join(c.dir, "auth.json"))
@@ -225,11 +232,13 @@ func openAuthService(dir string) (*authService, error) {
 			return nil, err
 		}
 		if err := s.persistLocked(); err != nil {
+			log.Printf("auth: direktori %s tidak bisa ditulis: %v", c.dir, err)
 			continue
 		}
+		log.Printf("auth: data disimpan di %s", s.path)
 		return s, nil
 	}
-	log.Printf("auth: DATA_DIR tidak bisa ditulis, memakai penyimpanan memori")
+	log.Printf("auth: tidak ada direktori yang bisa ditulis, memakai penyimpanan memori (data hilang saat restart)")
 	return newMemoryAuthService(), nil
 }
 
@@ -248,10 +257,29 @@ func (s *authService) persistLocked() error {
 		return err
 	}
 	tmp := s.path + ".tmp"
-	if err := os.WriteFile(tmp, b, 0o600); err != nil {
+	f, err := os.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o600)
+	if err != nil {
 		return err
 	}
-	return os.Rename(tmp, s.path)
+	// fsync sebelum rename agar mesin mati mendadak tidak meninggalkan auth.json kosong
+	_, werr := f.Write(b)
+	if werr == nil {
+		werr = f.Sync()
+	}
+	if cerr := f.Close(); werr == nil {
+		werr = cerr
+	}
+	if werr != nil {
+		return werr
+	}
+	if err := os.Rename(tmp, s.path); err != nil {
+		return err
+	}
+	if d, err := os.Open(filepath.Dir(s.path)); err == nil { // best-effort: sinkronkan entri direktori
+		_ = d.Sync()
+		_ = d.Close()
+	}
+	return nil
 }
 
 func pbkdf2SHA256(password, salt []byte, iter, keyLen int) []byte {
@@ -365,6 +393,9 @@ func (s *authService) register(ctx context.Context, email, nama, password string
 	defer s.mu.Unlock()
 	if _, ok := s.data.Users[email]; ok {
 		return userRec{}, errEmailTaken
+	}
+	if len(s.data.Users) >= s.maxUsers {
+		return userRec{}, errBusy
 	}
 	u := userRec{Email: email, Nama: nama, PasswordHash: hash, CreatedAt: s.now().UTC()}
 	s.data.Users[email] = u
@@ -546,17 +577,29 @@ func sessionToken(r *http.Request) string {
 	return c.Value
 }
 
+// limiterKey menyeragamkan IP; IPv6 dikelompokkan per /64 agar rotasi alamat dalam satu
+// prefiks tidak melewati batas.
+func limiterKey(ip net.IP) string {
+	if ip.To4() == nil {
+		return ip.Mask(net.CIDRMask(64, 128)).String() + "/64"
+	}
+	return ip.String()
+}
+
 func (s *authService) clientIP(r *http.Request) string {
 	if s.trustProxy {
 		// entri paling kanan ditambahkan oleh proxy tepercaya; sisanya bisa dipalsukan klien
 		parts := strings.Split(r.Header.Get("X-Forwarded-For"), ",")
 		if ip := net.ParseIP(strings.TrimSpace(parts[len(parts)-1])); ip != nil {
-			return ip.String()
+			return limiterKey(ip)
 		}
 	}
 	host, _, err := net.SplitHostPort(r.RemoteAddr)
 	if err != nil {
-		return r.RemoteAddr
+		host = r.RemoteAddr
+	}
+	if ip := net.ParseIP(host); ip != nil {
+		return limiterKey(ip)
 	}
 	return host
 }
@@ -590,7 +633,7 @@ func (s *authService) writeServiceError(w http.ResponseWriter, err error) {
 
 func (s *authService) routes(mux *http.ServeMux) {
 	mux.HandleFunc("POST /api/auth/register", func(w http.ResponseWriter, r *http.Request) {
-		if !s.registerIP.allow(s.clientIP(r)) {
+		if !s.registerIP.allow(s.clientIP(r)) || !s.registerAll.allow("*") {
 			tooManyRequests(w, s.registerIP.window)
 			return
 		}
@@ -612,11 +655,13 @@ func (s *authService) routes(mux *http.ServeMux) {
 			writeError(w, http.StatusBadRequest, fmt.Sprintf("nama maksimal %d karakter dan tanpa karakter kontrol", maxNamaRunes))
 			return
 		}
-		if len(in.Password) < minPasswordLen || len(in.Password) > maxPasswordLen {
+		if n := utf8.RuneCountInString(in.Password); n < minPasswordLen || n > maxPasswordLen {
 			writeError(w, http.StatusBadRequest, fmt.Sprintf("kata sandi harus %d-%d karakter", minPasswordLen, maxPasswordLen))
 			return
 		}
 		u, err := s.register(r.Context(), email, nama, in.Password)
+		// 409 membuka keberadaan akun (termasuk lewat waktu respons); risiko ini diterima demi
+		// umpan balik yang jelas dan dibatasi oleh rate limit register
 		if errors.Is(err, errEmailTaken) {
 			writeError(w, http.StatusConflict, err.Error())
 			return
@@ -641,17 +686,18 @@ func (s *authService) routes(mux *http.ServeMux) {
 			return
 		}
 		email := strings.ToLower(strings.TrimSpace(in.Email))
-		if len(email) > maxEmailLen || len(in.Password) > maxPasswordLen {
+		if len(email) > maxEmailLen || utf8.RuneCountInString(in.Password) > maxPasswordLen {
 			writeError(w, http.StatusUnauthorized, errBadLogin.Error())
 			return
 		}
-		if s.loginFail.blocked(email) { // dicek sebelum hashing agar tidak memakan CPU
+		// slot per email dipesan secara atomik sebelum hashing, sehingga permintaan serentak
+		// tidak bisa melampaui batas; slot dikembalikan (reset) saat login berhasil
+		if !s.loginFail.allow(email) {
 			tooManyRequests(w, s.loginFail.window)
 			return
 		}
 		token, u, err := s.login(r.Context(), email, in.Password)
 		if errors.Is(err, errBadLogin) {
-			s.loginFail.record(email)
 			writeError(w, http.StatusUnauthorized, err.Error())
 			return
 		}
