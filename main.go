@@ -12,7 +12,12 @@ import (
 var publicFiles embed.FS
 
 func newMux() http.Handler {
+	return newMuxWithStore(loadTransactions())
+}
+
+func newMuxWithStore(store *transactionStore) http.Handler {
 	mux := http.NewServeMux()
+	mux.HandleFunc("GET /api/transactions", store.handleList)
 	mux.HandleFunc("GET /health", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusOK)
