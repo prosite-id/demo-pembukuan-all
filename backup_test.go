@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"testing"
@@ -30,8 +31,64 @@ func TestBackupDataCopiesJSONOnly(t *testing.T) {
 	}
 }
 
+func writeJSON(t *testing.T, dir string) {
+	t.Helper()
+	if err := os.WriteFile(filepath.Join(dir, "jurnal.json"), []byte(`[]`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestBackupDataSkipsEmptySourceAndKeepsOldBackups(t *testing.T) {
+	src, dst := t.TempDir(), t.TempDir()
+	writeJSON(t, src)
+	base := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	if _, err := backupData(src, dst, 1, base); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, dir := range []string{t.TempDir(), filepath.Join(t.TempDir(), "tidak-ada")} {
+		if _, err := backupData(dir, dst, 1, base.Add(time.Hour)); !errors.Is(err, errNoData) {
+			t.Fatalf("diharapkan errNoData, dapat %v", err)
+		}
+	}
+	entries, err := os.ReadDir(dst)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 1 || entries[0].Name() != "backup-20260101-000000.000" {
+		t.Fatalf("cadangan lama harus tetap ada: %v", entries)
+	}
+}
+
+func TestBackupDataRemovesStaleTmp(t *testing.T) {
+	src, dst := t.TempDir(), t.TempDir()
+	writeJSON(t, src)
+	stale := filepath.Join(dst, ".backup-20250101-000000.000.tmp")
+	if err := os.MkdirAll(stale, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := backupData(src, dst, 3, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(stale); !os.IsNotExist(err) {
+		t.Fatalf("sisa .tmp harus dihapus: %v", err)
+	}
+}
+
+func TestResolveDataDir(t *testing.T) {
+	t.Setenv("DATA_DIR", "")
+	if got := resolveDataDir(); got != "/tmp/pembukuan-data" {
+		t.Fatalf("fallback salah: %s", got)
+	}
+	t.Setenv("DATA_DIR", "/var/data")
+	if got := resolveDataDir(); got != "/var/data" {
+		t.Fatalf("env diabaikan: %s", got)
+	}
+}
+
 func TestBackupDataPrunesOldest(t *testing.T) {
 	src, dst := t.TempDir(), t.TempDir()
+	writeJSON(t, src)
 	base := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
 	for i := 0; i < 4; i++ {
 		if _, err := backupData(src, dst, 2, base.Add(time.Duration(i)*time.Hour)); err != nil {
@@ -52,6 +109,7 @@ func TestBackupDataPrunesOldest(t *testing.T) {
 
 func TestRunBackupsStopsOnCancel(t *testing.T) {
 	src, dst := t.TempDir(), t.TempDir()
+	writeJSON(t, src)
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})
 	go func() {
