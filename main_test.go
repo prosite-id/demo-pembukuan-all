@@ -20,6 +20,19 @@ func TestHealth(t *testing.T) {
 	}
 }
 
+func TestLaporan(t *testing.T) {
+	req := httptest.NewRequest(http.MethodGet, "/laporan.html", nil)
+	rec := httptest.NewRecorder()
+	newMux().ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200, got %d", rec.Code)
+	}
+	if !strings.Contains(rec.Body.String(), "Laporan") {
+		t.Fatalf("expected heading in body, got %s", rec.Body.String())
+	}
+}
+
 func TestIndex(t *testing.T) {
 	req := httptest.NewRequest(http.MethodGet, "/", nil)
 	rec := httptest.NewRecorder()
