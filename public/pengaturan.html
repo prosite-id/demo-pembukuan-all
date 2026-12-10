@@ -1,0 +1,62 @@
+<!doctype html>
+<html lang="id">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Pengaturan - Website Pembukuan</title>
+  <style>
+    body { font-family: system-ui, sans-serif; margin: 2rem auto; max-width: 720px; padding: 0 1rem; color: #1f2937; }
+    label { display: block; margin-top: 1rem; font-weight: 600; }
+    input, select { width: 100%; padding: 0.5rem; margin-top: 0.25rem; box-sizing: border-box; }
+    button { margin-top: 1.5rem; padding: 0.5rem 1rem; }
+    #status { margin-top: 1rem; color: #4b5563; }
+    #status.error { color: #b91c1c; }
+  </style>
+</head>
+<body>
+  <p><a href="/">&larr; Beranda</a></p>
+  <h1>Pengaturan</h1>
+  <form id="form">
+    <label for="nama_usaha">Nama usaha</label>
+    <input id="nama_usaha" maxlength="100" />
+    <label for="mata_uang">Mata uang</label>
+    <select id="mata_uang">
+      <option value="IDR">IDR - Rupiah</option>
+      <option value="USD">USD - Dolar AS</option>
+      <option value="EUR">EUR - Euro</option>
+      <option value="SGD">SGD - Dolar Singapura</option>
+    </select>
+    <label for="bulan">Bulan awal tahun fiskal</label>
+    <select id="bulan"></select>
+    <button type="submit">Simpan</button>
+  </form>
+  <div id="status" role="status"></div>
+  <script>
+    const bulan = ["Januari","Februari","Maret","April","Mei","Juni","Juli","Agustus","September","Oktober","November","Desember"];
+    const $ = (id) => document.getElementById(id);
+    const status = (msg, err) => { $("status").textContent = msg; $("status").className = err ? "error" : ""; };
+    bulan.forEach((n, i) => $("bulan").add(new Option(n, i + 1)));
+
+    fetch("/api/settings").then((r) => r.json()).then((s) => {
+      $("nama_usaha").value = s.nama_usaha;
+      $("mata_uang").value = s.mata_uang;
+      $("bulan").value = s.bulan_awal_tahun_fiskal;
+    }).catch(() => status("Gagal memuat pengaturan.", true));
+
+    $("form").addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const res = await fetch("/api/settings", {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          nama_usaha: $("nama_usaha").value,
+          mata_uang: $("mata_uang").value,
+          bulan_awal_tahun_fiskal: Number($("bulan").value),
+        }),
+      });
+      const body = await res.json();
+      res.ok ? status("Pengaturan tersimpan.") : status(body.error || "Gagal menyimpan.", true);
+    });
+  </script>
+</body>
+</html>
