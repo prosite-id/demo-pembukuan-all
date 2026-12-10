@@ -41,7 +41,7 @@
       <input type="text" name="kategori" maxlength="50" />
     </label>
     <label>Jumlah (Rp)
-      <input type="number" name="jumlah" min="1" step="1" required />
+      <input type="number" name="jumlah" min="1" max="10000000000000" step="1" required />
     </label>
     <label class="full">Keterangan
       <input type="text" name="keterangan" maxlength="200" required />
@@ -73,7 +73,13 @@
     const kosong = document.getElementById('kosong');
     const rupiah = (n) => 'Rp ' + n.toLocaleString('id-ID');
 
-    form.elements.tanggal.value = new Date().toISOString().slice(0, 10);
+    // Tanggal lokal pengguna (toISOString memakai UTC, sehingga di WIB bisa mundur sehari).
+    const hariIni = new Date();
+    form.elements.tanggal.value = [
+      hariIni.getFullYear(),
+      String(hariIni.getMonth() + 1).padStart(2, '0'),
+      String(hariIni.getDate()).padStart(2, '0')
+    ].join('-');
 
     function sel(tag, text, cls) {
       const el = document.createElement(tag);
@@ -109,14 +115,40 @@
       document.getElementById('saldo').textContent = rupiah(masuk - keluar);
     }
 
+    async function pesanGagal(res, cadangan) {
+      try {
+        return (await res.json()).error || cadangan;
+      } catch (_) {
+        return cadangan;
+      }
+    }
+
     async function muat() {
-      const res = await fetch('/api/transaksi');
-      render(await res.json());
+      try {
+        const res = await fetch('/api/transaksi');
+        if (!res.ok) {
+          pesan.textContent = await pesanGagal(res, 'Gagal memuat transaksi');
+          return;
+        }
+        render(await res.json());
+      } catch (_) {
+        pesan.textContent = 'Gagal memuat transaksi';
+      }
     }
 
     async function hapusTransaksi(id) {
       if (!confirm('Hapus transaksi ini?')) return;
-      await fetch('/api/transaksi/' + id, { method: 'DELETE' });
+      pesan.textContent = '';
+      try {
+        const res = await fetch('/api/transaksi/' + id, { method: 'DELETE' });
+        if (!res.ok) {
+          pesan.textContent = await pesanGagal(res, 'Gagal menghapus transaksi');
+          return;
+        }
+      } catch (_) {
+        pesan.textContent = 'Gagal menghapus transaksi';
+        return;
+      }
       muat();
     }
 
@@ -124,19 +156,25 @@
       e.preventDefault();
       pesan.textContent = '';
       const data = new FormData(form);
-      const res = await fetch('/api/transaksi', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          tanggal: data.get('tanggal'),
-          jenis: data.get('jenis'),
-          kategori: data.get('kategori'),
-          keterangan: data.get('keterangan'),
-          jumlah: Number(data.get('jumlah'))
-        })
-      });
+      let res;
+      try {
+        res = await fetch('/api/transaksi', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            tanggal: data.get('tanggal'),
+            jenis: data.get('jenis'),
+            kategori: data.get('kategori'),
+            keterangan: data.get('keterangan'),
+            jumlah: Number(data.get('jumlah'))
+          })
+        });
+      } catch (_) {
+        pesan.textContent = 'Gagal menyimpan transaksi';
+        return;
+      }
       if (!res.ok) {
-        pesan.textContent = (await res.json()).error || 'Gagal menyimpan transaksi';
+        pesan.textContent = await pesanGagal(res, 'Gagal menyimpan transaksi');
         return;
       }
       form.elements.kategori.value = '';

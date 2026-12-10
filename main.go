@@ -38,8 +38,12 @@ func main() {
 	if dataDir == "" {
 		dataDir = "data"
 	}
+	s, err := newStore(dataDir)
+	if err != nil {
+		log.Fatal(err)
+	}
 	log.Printf("Listening on :%s", port)
-	if err := http.ListenAndServe(":"+port, newMux(newStore(dataDir))); err != nil {
+	if err := http.ListenAndServe(":"+port, newMux(s)); err != nil {
 		log.Fatal(err)
 	}
 }
