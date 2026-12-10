@@ -1,0 +1,81 @@
+<!doctype html>
+<html lang="id">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Laporan - Website Pembukuan</title>
+  <style>
+    body { font-family: system-ui, sans-serif; margin: 2rem auto; max-width: 720px; padding: 0 1rem; color: #1f2937; }
+    h1 { margin-bottom: 0.25rem; }
+    table { width: 100%; border-collapse: collapse; margin-top: 1rem; }
+    th, td { text-align: left; padding: 0.5rem; border-bottom: 1px solid #e5e7eb; }
+    td.num, th.num { text-align: right; }
+    .empty { color: #4b5563; }
+  </style>
+</head>
+<body>
+  <h1>Laporan</h1>
+  <p><a href="/">Beranda</a></p>
+  <p id="kosong" class="empty" hidden>Belum ada transaksi.</p>
+  <table id="tabel" hidden>
+    <thead>
+      <tr><th>Bulan</th><th class="num">Pemasukan</th><th class="num">Pengeluaran</th><th class="num">Saldo</th></tr>
+    </thead>
+    <tbody id="isi"></tbody>
+    <tfoot id="total"></tfoot>
+  </table>
+  <script>
+    // Transaksi dibaca dari localStorage["transaksi"]:
+    // [{"tanggal":"2026-01-31","jenis":"masuk"|"keluar","jumlah":1000}]
+    function muatTransaksi() {
+      try {
+        var data = JSON.parse(localStorage.getItem("transaksi") || "[]");
+        return Array.isArray(data) ? data : [];
+      } catch (e) {
+        return [];
+      }
+    }
+
+    function rekap(transaksi) {
+      var perBulan = {};
+      transaksi.forEach(function (t) {
+        var jumlah = Number(t.jumlah);
+        if (!t.tanggal || !isFinite(jumlah)) return;
+        var bulan = String(t.tanggal).slice(0, 7);
+        var r = perBulan[bulan] || (perBulan[bulan] = { masuk: 0, keluar: 0 });
+        if (t.jenis === "masuk") r.masuk += jumlah;
+        else if (t.jenis === "keluar") r.keluar += jumlah;
+      });
+      return perBulan;
+    }
+
+    var rupiah = new Intl.NumberFormat("id-ID", { style: "currency", currency: "IDR", maximumFractionDigits: 0 });
+
+    function baris(label, masuk, keluar, tag) {
+      var tr = document.createElement("tr");
+      [label, rupiah.format(masuk), rupiah.format(keluar), rupiah.format(masuk - keluar)].forEach(function (teks, i) {
+        var td = document.createElement(tag);
+        if (i > 0) td.className = "num";
+        td.textContent = teks;
+        tr.appendChild(td);
+      });
+      return tr;
+    }
+
+    var perBulan = rekap(muatTransaksi());
+    var bulan = Object.keys(perBulan).sort();
+    if (bulan.length === 0) {
+      document.getElementById("kosong").hidden = false;
+    } else {
+      var tm = 0, tk = 0;
+      bulan.forEach(function (b) {
+        tm += perBulan[b].masuk;
+        tk += perBulan[b].keluar;
+        document.getElementById("isi").appendChild(baris(b, perBulan[b].masuk, perBulan[b].keluar, "td"));
+      });
+      document.getElementById("total").appendChild(baris("Total", tm, tk, "th"));
+      document.getElementById("tabel").hidden = false;
+    }
+  </script>
+</body>
+</html>
