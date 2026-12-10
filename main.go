@@ -18,6 +18,7 @@ func newMux() http.Handler {
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write([]byte(`{"ok":true}`))
 	})
+	mux.HandleFunc("GET /api/ringkasan", handleRingkasan)
 
 	sub, err := fs.Sub(publicFiles, "public")
 	if err != nil {
