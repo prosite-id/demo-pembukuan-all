@@ -2,6 +2,9 @@ package main
 
 import (
 	"encoding/json"
+	"errors"
+	"io/fs"
+	"log"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -14,6 +17,7 @@ import (
 const (
 	defaultPerPage = 20
 	maxPerPage     = 100
+	maxParamLen    = 100
 )
 
 type Transaction struct {
@@ -38,21 +42,26 @@ type transactionStore struct {
 }
 
 // loadTransactions membaca transactions.json dari DATA_DIR bila ada;
-// bila tidak ada atau tidak terbaca, daftar dimulai kosong.
+// (fallback /tmp/pembukuan-data); bila tidak ada, daftar dimulai kosong.
 func loadTransactions() *transactionStore {
 	s := &transactionStore{items: []Transaction{}}
 	dir := os.Getenv("DATA_DIR")
 	if dir == "" {
-		return s
+		dir = "/tmp/pembukuan-data"
 	}
 	b, err := os.ReadFile(filepath.Join(dir, "transactions.json"))
 	if err != nil {
+		if !errors.Is(err, fs.ErrNotExist) {
+			log.Printf("gagal membaca transactions.json: %v", err)
+		}
 		return s
 	}
 	var items []Transaction
-	if json.Unmarshal(b, &items) == nil {
-		s.items = items
+	if err := json.Unmarshal(b, &items); err != nil {
+		log.Printf("transactions.json tidak valid: %v", err)
+		return s
 	}
+	s.items = items
 	return s
 }
 
@@ -109,6 +118,10 @@ func (s *transactionStore) handleList(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	if len(q.Get("category")) > maxParamLen || len(q.Get("q")) > maxParamLen {
+		writeError(w, http.StatusBadRequest, "category/q terlalu panjang")
+		return
+	}
 	category := strings.ToLower(q.Get("category"))
 	search := strings.ToLower(q.Get("q"))
 
@@ -142,13 +155,14 @@ func (s *transactionStore) handleList(w http.ResponseWriter, r *http.Request) {
 
 	total := len(filtered)
 	totalPages := (total + perPage - 1) / perPage
-	start := (page - 1) * perPage
-	if start > total {
-		start = total
-	}
-	end := start + perPage
-	if end > total {
-		end = total
+	// Bandingkan page dengan totalPages sebelum mengalikan agar tidak overflow.
+	start, end := total, total
+	if page <= totalPages {
+		start = (page - 1) * perPage
+		end = start + perPage
+		if end > total {
+			end = total
+		}
 	}
 
 	writeJSON(w, http.StatusOK, transactionList{

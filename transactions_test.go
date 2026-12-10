@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 )
 
@@ -67,6 +68,28 @@ func TestListPagination(t *testing.T) {
 	code, out = doList(t, "?per_page=3&page=9")
 	if code != 200 || len(out.Data) != 0 || out.Total != 4 {
 		t.Fatalf("unexpected: %d %+v", code, out)
+	}
+}
+
+func TestListExtremePage(t *testing.T) {
+	for _, q := range []string{
+		"?page=100000000000000000&per_page=100",
+		"?page=9223372036854775807&per_page=100",
+		"?page=9223372036854775807",
+	} {
+		code, out := doList(t, q)
+		if code != 200 || len(out.Data) != 0 || out.Total != 4 {
+			t.Errorf("%s: unexpected %d %+v", q, code, out)
+		}
+	}
+}
+
+func TestListParamTooLong(t *testing.T) {
+	long := strings.Repeat("a", maxParamLen+1)
+	for _, q := range []string{"?q=" + long, "?category=" + long} {
+		if code, _ := doList(t, q); code != http.StatusBadRequest {
+			t.Errorf("expected 400, got %d", code)
+		}
 	}
 }
 
