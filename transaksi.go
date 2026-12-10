@@ -1,8 +1,12 @@
 package main
 
 import (
+	"crypto/subtle"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"io"
+	"log"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -11,11 +15,19 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 )
 
 const (
 	tipePemasukan   = "pemasukan"
 	tipePengeluaran = "pengeluaran"
+
+	maxKategori     = 100
+	maxKeterangan   = 500
+	maxJumlah       = 1_000_000_000_000_000 // 1e15 rupiah
+	maxTransaksi    = 10000
+	maxBodyBytes    = 64 << 10
+	tmpFallbackName = "pembukuan-data"
 )
 
 // Transaksi adalah satu catatan pembukuan.
@@ -48,16 +60,32 @@ func (in *transaksiInput) validate() string {
 	if in.Kategori == "" {
 		return "kategori wajib diisi"
 	}
+	if utf8.RuneCountInString(in.Kategori) > maxKategori {
+		return fmt.Sprintf("kategori maksimal %d karakter", maxKategori)
+	}
+	if utf8.RuneCountInString(in.Keterangan) > maxKeterangan {
+		return fmt.Sprintf("keterangan maksimal %d karakter", maxKeterangan)
+	}
 	if in.Jumlah <= 0 {
 		return "jumlah harus lebih besar dari 0"
+	}
+	if in.Jumlah > maxJumlah {
+		return fmt.Sprintf("jumlah maksimal %d", int64(maxJumlah))
 	}
 	return ""
 }
 
-var errTidakDitemukan = errors.New("transaksi tidak ditemukan")
+var (
+	errTidakDitemukan = errors.New("transaksi tidak ditemukan")
+	errBatasTransaksi = errors.New("jumlah transaksi sudah mencapai batas")
+	// errBerkasData menandai berkas data yang ada tetapi rusak atau tak terbaca;
+	// berbeda dengan folder yang tidak bisa ditulis, ini tidak boleh dilewati.
+	errBerkasData = errors.New("berkas data tidak bisa dibaca")
+)
 
 // transaksiStore menyimpan transaksi di memori dan, bila path tidak kosong,
-// menulisnya ke file JSON. Bila file tidak bisa ditulis, data tetap di memori.
+// menulisnya ke file JSON. Bila penulisan gagal, create/update/delete
+// membatalkan perubahan dan mengembalikan error.
 type transaksiStore struct {
 	mu     sync.Mutex
 	path   string
@@ -65,35 +93,54 @@ type transaksiStore struct {
 	items  map[int]Transaksi
 }
 
-// newTransaksiStore membuat store di dir. Bila dir kosong atau tidak bisa
-// dipakai (mis. filesystem read-only), dicoba /tmp/pembukuan-data lalu memori.
-func newTransaksiStore(dir string) *transaksiStore {
-	s := &transaksiStore{nextID: 1, items: map[int]Transaksi{}}
+// newTransaksiStore membuat store di dir. Bila dir kosong, data hanya di memori.
+// Bila folder tidak bisa ditulis (mis. filesystem read-only), dicoba folder
+// pribadi di os.TempDir() lalu memori; setiap peralihan dicatat di log.
+// Berkas data yang ada tetapi rusak/tak terbaca mengembalikan error.
+func newTransaksiStore(dir string) (*transaksiStore, error) {
 	if dir == "" {
-		return s
+		return &transaksiStore{nextID: 1, items: map[int]Transaksi{}}, nil
 	}
-	for _, d := range []string{dir, filepath.Join(os.TempDir(), "pembukuan-data")} {
-		if err := os.MkdirAll(d, 0o755); err != nil {
-			continue
+	tmpDir := filepath.Join(os.TempDir(), tmpFallbackName+"-"+strconv.Itoa(os.Getuid()))
+	for i, d := range []string{dir, tmpDir} {
+		s, err := openTransaksiStore(d, i > 0)
+		if err == nil {
+			log.Printf("data transaksi disimpan di %s", s.path)
+			return s, nil
 		}
-		p := filepath.Join(d, "transaksi.json")
-		if err := s.load(p); err != nil {
-			continue
+		if errors.Is(err, errBerkasData) {
+			return nil, err
 		}
-		s.path = p
-		return s
+		log.Printf("folder data %s tidak bisa dipakai: %v", d, err)
 	}
-	return s
+	log.Printf("PERINGATAN: data transaksi hanya disimpan di memori dan hilang saat server berhenti")
+	return &transaksiStore{nextID: 1, items: map[int]Transaksi{}}, nil
 }
 
-// load membaca file bila ada, dan memastikan lokasinya bisa ditulis.
-func (s *transaksiStore) load(p string) error {
+// openTransaksiStore memuat transaksi.json di d dan memastikan d bisa ditulis.
+// Bila private, d harus berupa folder asli bermode 0700 (bukan symlink), agar
+// pengguna lain di host bersama tidak bisa menanam atau membaca data.
+func openTransaksiStore(d string, private bool) (*transaksiStore, error) {
+	if err := os.MkdirAll(d, 0o700); err != nil {
+		return nil, err
+	}
+	if private {
+		fi, err := os.Lstat(d)
+		if err != nil {
+			return nil, err
+		}
+		if !fi.IsDir() || fi.Mode().Perm() != 0o700 {
+			return nil, fmt.Errorf("%s harus folder bermode 0700", d)
+		}
+	}
+	s := &transaksiStore{nextID: 1, items: map[int]Transaksi{}}
+	p := filepath.Join(d, "transaksi.json")
 	b, err := os.ReadFile(p)
 	switch {
 	case err == nil:
 		var list []Transaksi
 		if err := json.Unmarshal(b, &list); err != nil {
-			return err
+			return nil, fmt.Errorf("%w: %s: %v", errBerkasData, p, err)
 		}
 		for _, t := range list {
 			s.items[t.ID] = t
@@ -101,16 +148,14 @@ func (s *transaksiStore) load(p string) error {
 				s.nextID = t.ID + 1
 			}
 		}
-	case errors.Is(err, os.ErrNotExist):
-		s.path = p
-		if err := s.persist(); err != nil {
-			s.path = ""
-			return err
-		}
-	default:
-		return err
+	case !errors.Is(err, os.ErrNotExist):
+		return nil, fmt.Errorf("%w: %s: %v", errBerkasData, p, err)
 	}
-	return nil
+	s.path = p
+	if err := s.persist(); err != nil {
+		return nil, err
+	}
+	return s, nil
 }
 
 // persist menulis semua item secara atomik; pemanggil memegang s.mu.
@@ -123,10 +168,16 @@ func (s *transaksiStore) persist() error {
 		return err
 	}
 	tmp := s.path + ".tmp"
-	if err := os.WriteFile(tmp, b, 0o644); err != nil {
+	_ = os.Remove(tmp) // sisa penulisan gagal bisa berizin lebih longgar
+	if err := os.WriteFile(tmp, b, 0o600); err != nil {
+		_ = os.Remove(tmp)
 		return err
 	}
-	return os.Rename(tmp, s.path)
+	if err := os.Rename(tmp, s.path); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	return nil
 }
 
 func (s *transaksiStore) sorted() []Transaksi {
@@ -167,6 +218,9 @@ func (s *transaksiStore) get(id int) (Transaksi, error) {
 func (s *transaksiStore) create(in transaksiInput) (Transaksi, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if len(s.items) >= maxTransaksi {
+		return Transaksi{}, errBatasTransaksi
+	}
 	t := Transaksi{ID: s.nextID, Tanggal: in.Tanggal, Tipe: in.Tipe, Kategori: in.Kategori, Keterangan: in.Keterangan, Jumlah: in.Jumlah}
 	s.items[t.ID] = t
 	s.nextID++
@@ -230,10 +284,24 @@ func parseID(w http.ResponseWriter, r *http.Request) (int, bool) {
 
 func decodeInput(w http.ResponseWriter, r *http.Request) (transaksiInput, bool) {
 	var in transaksiInput
-	r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
+	r.Body = http.MaxBytesReader(w, r.Body, maxBodyBytes)
 	dec := json.NewDecoder(r.Body)
 	dec.DisallowUnknownFields()
-	if err := dec.Decode(&in); err != nil {
+	err := dec.Decode(&in)
+	if err == nil {
+		// hanya satu nilai JSON yang boleh ada di body
+		if err = dec.Decode(&struct{}{}); err == io.EOF {
+			err = nil
+		} else if err == nil {
+			err = errors.New("data setelah objek JSON")
+		}
+	}
+	if err != nil {
+		var tooBig *http.MaxBytesError
+		if errors.As(err, &tooBig) {
+			writeError(w, http.StatusRequestEntityTooLarge, "body terlalu besar")
+			return in, false
+		}
 		writeError(w, http.StatusBadRequest, "body JSON tidak valid")
 		return in, false
 	}
@@ -249,12 +317,39 @@ func writeStoreError(w http.ResponseWriter, err error) {
 		writeError(w, http.StatusNotFound, err.Error())
 		return
 	}
+	if errors.Is(err, errBatasTransaksi) {
+		writeError(w, http.StatusConflict, err.Error())
+		return
+	}
+	log.Printf("gagal menyimpan transaksi: %v", err)
 	writeError(w, http.StatusInternalServerError, "gagal menyimpan data")
 }
 
-// registerTransaksiRoutes memasang endpoint CRUD /api/transaksi pada mux.
-func registerTransaksiRoutes(mux *http.ServeMux, s *transaksiStore) {
-	mux.HandleFunc("GET /api/transaksi", func(w http.ResponseWriter, r *http.Request) {
+// requireToken hanya meneruskan request dengan header "Authorization: Bearer <token>".
+// Bila token kosong (API_TOKEN belum diatur), API menolak semua request.
+func requireToken(token string, next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if token == "" {
+			writeError(w, http.StatusServiceUnavailable, "autentikasi belum dikonfigurasi (API_TOKEN)")
+			return
+		}
+		got, ok := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
+		if !ok || subtle.ConstantTimeCompare([]byte(got), []byte(token)) != 1 {
+			w.Header().Set("WWW-Authenticate", "Bearer")
+			writeError(w, http.StatusUnauthorized, "token tidak valid")
+			return
+		}
+		next(w, r)
+	}
+}
+
+// registerTransaksiRoutes memasang endpoint CRUD /api/transaksi pada mux,
+// semuanya dilindungi bearer token.
+func registerTransaksiRoutes(mux *http.ServeMux, s *transaksiStore, token string) {
+	handle := func(pattern string, h http.HandlerFunc) {
+		mux.HandleFunc(pattern, requireToken(token, h))
+	}
+	handle("GET /api/transaksi", func(w http.ResponseWriter, r *http.Request) {
 		tipe := r.URL.Query().Get("tipe")
 		if tipe != "" && tipe != tipePemasukan && tipe != tipePengeluaran {
 			writeError(w, http.StatusBadRequest, "tipe harus 'pemasukan' atau 'pengeluaran'")
@@ -263,7 +358,7 @@ func registerTransaksiRoutes(mux *http.ServeMux, s *transaksiStore) {
 		writeJSON(w, http.StatusOK, s.list(tipe))
 	})
 
-	mux.HandleFunc("POST /api/transaksi", func(w http.ResponseWriter, r *http.Request) {
+	handle("POST /api/transaksi", func(w http.ResponseWriter, r *http.Request) {
 		in, ok := decodeInput(w, r)
 		if !ok {
 			return
@@ -277,7 +372,7 @@ func registerTransaksiRoutes(mux *http.ServeMux, s *transaksiStore) {
 		writeJSON(w, http.StatusCreated, t)
 	})
 
-	mux.HandleFunc("GET /api/transaksi/{id}", func(w http.ResponseWriter, r *http.Request) {
+	handle("GET /api/transaksi/{id}", func(w http.ResponseWriter, r *http.Request) {
 		id, ok := parseID(w, r)
 		if !ok {
 			return
@@ -290,7 +385,7 @@ func registerTransaksiRoutes(mux *http.ServeMux, s *transaksiStore) {
 		writeJSON(w, http.StatusOK, t)
 	})
 
-	mux.HandleFunc("PUT /api/transaksi/{id}", func(w http.ResponseWriter, r *http.Request) {
+	handle("PUT /api/transaksi/{id}", func(w http.ResponseWriter, r *http.Request) {
 		id, ok := parseID(w, r)
 		if !ok {
 			return
@@ -307,7 +402,7 @@ func registerTransaksiRoutes(mux *http.ServeMux, s *transaksiStore) {
 		writeJSON(w, http.StatusOK, t)
 	})
 
-	mux.HandleFunc("DELETE /api/transaksi/{id}", func(w http.ResponseWriter, r *http.Request) {
+	handle("DELETE /api/transaksi/{id}", func(w http.ResponseWriter, r *http.Request) {
 		id, ok := parseID(w, r)
 		if !ok {
 			return

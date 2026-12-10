@@ -12,12 +12,13 @@ import (
 var publicFiles embed.FS
 
 func newMux() http.Handler {
-	return newMuxWithStore(newTransaksiStore(""))
+	store, _ := newTransaksiStore("") // store memori tidak pernah gagal
+	return newMuxWithStore(store, "")
 }
 
-func newMuxWithStore(store *transaksiStore) http.Handler {
+func newMuxWithStore(store *transaksiStore, apiToken string) http.Handler {
 	mux := http.NewServeMux()
-	registerTransaksiRoutes(mux, store)
+	registerTransaksiRoutes(mux, store, apiToken)
 	mux.HandleFunc("GET /health", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusOK)
@@ -41,9 +42,16 @@ func main() {
 	if dataDir == "" {
 		dataDir = "data"
 	}
-	store := newTransaksiStore(dataDir)
+	store, err := newTransaksiStore(dataDir)
+	if err != nil {
+		log.Fatal(err)
+	}
+	apiToken := os.Getenv("API_TOKEN")
+	if apiToken == "" {
+		log.Print("PERINGATAN: API_TOKEN belum diatur, /api/transaksi menolak semua request")
+	}
 	log.Printf("Listening on :%s", port)
-	if err := http.ListenAndServe(":"+port, newMuxWithStore(store)); err != nil {
+	if err := http.ListenAndServe(":"+port, newMuxWithStore(store, apiToken)); err != nil {
 		log.Fatal(err)
 	}
 }
