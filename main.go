@@ -6,6 +6,7 @@ import (
 	"log"
 	"net/http"
 	"os"
+	"time"
 )
 
 //go:embed public
@@ -37,7 +38,14 @@ func main() {
 		port = "8080"
 	}
 	log.Printf("Listening on :%s", port)
-	if err := http.ListenAndServe(":"+port, newMux()); err != nil {
+	srv := &http.Server{
+		Addr:              ":" + port,
+		Handler:           newMux(),
+		ReadHeaderTimeout: 5 * time.Second,
+		ReadTimeout:       15 * time.Second,
+		IdleTimeout:       60 * time.Second,
+	}
+	if err := srv.ListenAndServe(); err != nil {
 		log.Fatal(err)
 	}
 }

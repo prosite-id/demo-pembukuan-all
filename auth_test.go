@@ -1,9 +1,11 @@
 package main
 
 import (
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -150,6 +152,78 @@ func TestLoginRateLimitExpires(t *testing.T) {
 	}
 	if len(a.failures) != 0 {
 		t.Fatalf("expected failures to be cleaned, got %d", len(a.failures))
+	}
+}
+
+func TestLoginRateLimitConcurrent(t *testing.T) {
+	t.Setenv("AUTH_USERNAME", "admin")
+	t.Setenv("AUTH_PASSWORD", "rahasia")
+	h := newMux()
+
+	const n = 200
+	codes := make(chan int, n)
+	var wg sync.WaitGroup
+	for i := 0; i < n; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			codes <- loginVia(h, "10.0.0.1:1000", "application/json", `{"username":"admin","password":"salah"}`).Code
+		}()
+	}
+	wg.Wait()
+	close(codes)
+
+	counts := map[int]int{}
+	for c := range codes {
+		counts[c]++
+	}
+	if counts[http.StatusUnauthorized] != maxFailures || counts[http.StatusTooManyRequests] != n-maxFailures {
+		t.Fatalf("expected %d x 401 and %d x 429, got %v", maxFailures, n-maxFailures, counts)
+	}
+}
+
+func TestLoginSuccessDoesNotConsumeBudget(t *testing.T) {
+	t.Setenv("AUTH_USERNAME", "admin")
+	t.Setenv("AUTH_PASSWORD", "rahasia")
+	h := newMux()
+	good := `{"username":"admin","password":"rahasia"}`
+
+	for i := 0; i < maxFailures*3; i++ {
+		if rec := loginVia(h, "10.0.0.1:1000", "application/json", good); rec.Code != http.StatusOK {
+			t.Fatalf("login %d: expected 200, got %d", i, rec.Code)
+		}
+	}
+}
+
+func TestLoginGlobalRateLimit(t *testing.T) {
+	t.Setenv("AUTH_USERNAME", "admin")
+	t.Setenv("AUTH_PASSWORD", "rahasia")
+	h := newMux()
+
+	for i := 0; i < maxGlobalFailures; i++ {
+		remote := fmt.Sprintf("10.0.%d.%d:1000", i/250, i%250+1)
+		if rec := loginVia(h, remote, "application/json", `{"username":"admin","password":"salah"}`); rec.Code != http.StatusUnauthorized {
+			t.Fatalf("attempt %d: expected 401, got %d", i, rec.Code)
+		}
+	}
+	rec := loginVia(h, "192.168.1.1:1000", "application/json", `{"username":"admin","password":"rahasia"}`)
+	if rec.Code != http.StatusTooManyRequests {
+		t.Fatalf("expected 429 from global limit, got %d", rec.Code)
+	}
+}
+
+func TestClientIPGroupsIPv6(t *testing.T) {
+	key := func(remote string) string {
+		return clientIP(&http.Request{RemoteAddr: remote})
+	}
+	if key("[2001:db8:1:2::1]:80") != key("[2001:db8:1:2:ffff::9]:81") {
+		t.Fatal("addresses in the same /64 should share a key")
+	}
+	if key("[2001:db8:1:2::1]:80") == key("[2001:db8:1:3::1]:80") {
+		t.Fatal("different /64 prefixes should not share a key")
+	}
+	if key("10.0.0.1:80") == key("10.0.0.2:80") {
+		t.Fatal("different IPv4 addresses should not share a key")
 	}
 }
 

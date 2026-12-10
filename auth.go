@@ -20,8 +20,10 @@ const (
 	sessionCookie = "session"
 	sessionTTL    = 12 * time.Hour
 
-	maxFailures   = 5
-	failureWindow = time.Minute
+	// Batas percobaan login per klien dan global (satu akun bersama), per jendela.
+	maxFailures       = 5
+	maxGlobalFailures = 50
+	failureWindow     = time.Minute
 )
 
 type loginRequest struct {
@@ -41,6 +43,7 @@ type authHandler struct {
 	now      func() time.Time
 	sessions map[string]time.Time
 	failures map[string]failureRecord
+	global   failureRecord
 }
 
 func newAuthHandler() *authHandler {
@@ -57,12 +60,23 @@ func writeJSON(w http.ResponseWriter, status int, body string) {
 	_, _ = w.Write([]byte(body))
 }
 
+// clientIP mengembalikan kunci pembatasan untuk klien: alamat IPv4, atau prefiks /64 untuk
+// IPv6 agar satu penyerang tidak mendapat jatah baru per alamat. Memakai RemoteAddr, bukan
+// X-Forwarded-For; di belakang reverse proxy semua klien tampak satu alamat, dan batas
+// per klien praktis menjadi batas bersama.
 func clientIP(r *http.Request) string {
 	host, _, err := net.SplitHostPort(r.RemoteAddr)
 	if err != nil {
-		return r.RemoteAddr
+		host = r.RemoteAddr
 	}
-	return host
+	ip := net.ParseIP(host)
+	if ip == nil {
+		return host
+	}
+	if ip.To4() == nil {
+		return ip.Mask(net.CIDRMask(64, 128)).String() + "/64"
+	}
+	return ip.String()
 }
 
 // sweep menghapus sesi dan catatan gagal yang sudah kedaluwarsa. Pemanggil harus memegang mu.
@@ -77,37 +91,53 @@ func (a *authHandler) sweep(now time.Time) {
 			delete(a.failures, ip)
 		}
 	}
+	if !now.Before(a.global.reset) {
+		a.global = failureRecord{}
+	}
 }
 
-// blocked melaporkan apakah ip sudah mencapai batas gagal, beserta sisa waktu tunggu.
-func (a *authHandler) blocked(ip string) (bool, time.Duration) {
+// reserve memeriksa batas dan memesan satu slot percobaan untuk ip dalam satu langkah di bawah
+// satu kunci, sehingga permintaan serentak tidak bisa sama-sama lolos pengecekan. Bila ditolak,
+// wait adalah sisa waktu tunggu. Slot dikembalikan lewat refund bila login berhasil.
+func (a *authHandler) reserve(ip string) (ok bool, wait time.Duration) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	now := a.now()
 	a.sweep(now)
-	rec, ok := a.failures[ip]
-	if ok && rec.count >= maxFailures {
-		return true, rec.reset.Sub(now)
-	}
-	return false, 0
-}
 
-func (a *authHandler) recordFailure(ip string) {
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	now := a.now()
-	rec, ok := a.failures[ip]
-	if !ok || !now.Before(rec.reset) {
-		rec = failureRecord{reset: now.Add(failureWindow)}
+	rec := a.failures[ip]
+	if rec.count >= maxFailures {
+		return false, rec.reset.Sub(now)
+	}
+	if a.global.count >= maxGlobalFailures {
+		return false, a.global.reset.Sub(now)
+	}
+	if rec.count == 0 {
+		rec.reset = now.Add(failureWindow)
 	}
 	rec.count++
 	a.failures[ip] = rec
+	if a.global.count == 0 {
+		a.global.reset = now.Add(failureWindow)
+	}
+	a.global.count++
+	return true, 0
 }
 
-func (a *authHandler) clearFailures(ip string) {
+// refund mengembalikan slot yang dipesan reserve untuk login yang berhasil.
+func (a *authHandler) refund(ip string) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	delete(a.failures, ip)
+	if rec, ok := a.failures[ip]; ok {
+		if rec.count--; rec.count <= 0 {
+			delete(a.failures, ip)
+		} else {
+			a.failures[ip] = rec
+		}
+	}
+	if a.global.count > 0 {
+		a.global.count--
+	}
 }
 
 // valid melaporkan apakah token adalah sesi yang masih berlaku.
@@ -142,13 +172,6 @@ func (a *authHandler) login(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	ip := clientIP(r)
-	if limited, wait := a.blocked(ip); limited {
-		w.Header().Set("Retry-After", strconv.Itoa(int(wait.Seconds())+1))
-		writeJSON(w, http.StatusTooManyRequests, `{"ok":false,"error":"terlalu banyak percobaan, coba lagi nanti"}`)
-		return
-	}
-
 	if !isJSON(r) {
 		writeJSON(w, http.StatusUnsupportedMediaType, `{"ok":false,"error":"Content-Type harus application/json"}`)
 		return
@@ -166,14 +189,22 @@ func (a *authHandler) login(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// Pengecekan batas dan pemesanan slot atomik, tepat sebelum kredensial dibandingkan.
+	ip := clientIP(r)
+	ok, wait := a.reserve(ip)
+	if !ok {
+		w.Header().Set("Retry-After", strconv.Itoa(int(wait.Seconds())+1))
+		writeJSON(w, http.StatusTooManyRequests, `{"ok":false,"error":"terlalu banyak percobaan, coba lagi nanti"}`)
+		return
+	}
+
 	userOK := equalHashed(req.Username, wantUser)
 	passOK := equalHashed(req.Password, wantPass)
 	if !userOK || !passOK {
-		a.recordFailure(ip)
 		writeJSON(w, http.StatusUnauthorized, `{"ok":false,"error":"username atau password salah"}`)
 		return
 	}
-	a.clearFailures(ip)
+	a.refund(ip)
 
 	buf := make([]byte, 32)
 	if _, err := rand.Read(buf); err != nil {
