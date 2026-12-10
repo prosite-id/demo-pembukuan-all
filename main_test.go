@@ -33,7 +33,7 @@ func TestListenAddr(t *testing.T) {
 
 func TestNewServerTimeouts(t *testing.T) {
 	srv := newServer(":8080")
-	if srv.ReadHeaderTimeout == 0 || srv.IdleTimeout == 0 {
+	if srv.ReadHeaderTimeout == 0 || srv.IdleTimeout == 0 || srv.MaxHeaderBytes == 0 {
 		t.Fatal("expected timeouts to be set")
 	}
 }
