@@ -32,3 +32,16 @@ func TestIndex(t *testing.T) {
 		t.Fatalf("expected title in body, got %s", rec.Body.String())
 	}
 }
+
+func TestIndexResponsive(t *testing.T) {
+	req := httptest.NewRequest(http.MethodGet, "/", nil)
+	rec := httptest.NewRecorder()
+	newMux().ServeHTTP(rec, req)
+
+	body := rec.Body.String()
+	for _, want := range []string{`name="viewport"`, "@media (max-width: 600px)"} {
+		if !strings.Contains(body, want) {
+			t.Fatalf("expected %q in body", want)
+		}
+	}
+}
