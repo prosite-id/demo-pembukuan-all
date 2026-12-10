@@ -1,0 +1,151 @@
+<!doctype html>
+<html lang="id">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Pencatatan Transaksi - Website Pembukuan</title>
+  <style>
+    body { font-family: system-ui, sans-serif; margin: 2rem auto; max-width: 860px; padding: 0 1rem; color: #1f2937; }
+    h1 { margin-bottom: 0.25rem; }
+    a { color: #2563eb; }
+    form { display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 0.75rem; margin: 1.5rem 0; }
+    label { display: flex; flex-direction: column; font-size: 0.875rem; gap: 0.25rem; }
+    input, select, button { font: inherit; padding: 0.4rem 0.5rem; }
+    button { cursor: pointer; }
+    .full { grid-column: 1 / -1; }
+    #pesan { color: #b91c1c; min-height: 1.25rem; margin: 0; }
+    .ringkasan { display: flex; gap: 1.5rem; flex-wrap: wrap; margin-bottom: 1rem; }
+    .ringkasan div { background: #f3f4f6; border-radius: 6px; padding: 0.5rem 0.9rem; }
+    table { width: 100%; border-collapse: collapse; }
+    th, td { text-align: left; padding: 0.4rem 0.5rem; border-bottom: 1px solid #e5e7eb; }
+    td.angka, th.angka { text-align: right; }
+    .pemasukan { color: #15803d; }
+    .pengeluaran { color: #b91c1c; }
+  </style>
+</head>
+<body>
+  <p><a href="/">&larr; Beranda</a></p>
+  <h1>Pencatatan Transaksi</h1>
+
+  <form id="form-transaksi">
+    <label>Tanggal
+      <input type="date" name="tanggal" required />
+    </label>
+    <label>Jenis
+      <select name="jenis" required>
+        <option value="pemasukan">Pemasukan</option>
+        <option value="pengeluaran">Pengeluaran</option>
+      </select>
+    </label>
+    <label>Kategori
+      <input type="text" name="kategori" maxlength="50" />
+    </label>
+    <label>Jumlah (Rp)
+      <input type="number" name="jumlah" min="1" step="1" required />
+    </label>
+    <label class="full">Keterangan
+      <input type="text" name="keterangan" maxlength="200" required />
+    </label>
+    <button type="submit" class="full">Simpan Transaksi</button>
+    <p id="pesan" class="full" role="alert"></p>
+  </form>
+
+  <div class="ringkasan">
+    <div>Pemasukan: <strong id="total-pemasukan">Rp 0</strong></div>
+    <div>Pengeluaran: <strong id="total-pengeluaran">Rp 0</strong></div>
+    <div>Saldo: <strong id="saldo">Rp 0</strong></div>
+  </div>
+
+  <table>
+    <thead>
+      <tr>
+        <th>Tanggal</th><th>Jenis</th><th>Kategori</th><th>Keterangan</th><th class="angka">Jumlah</th><th></th>
+      </tr>
+    </thead>
+    <tbody id="daftar"></tbody>
+  </table>
+  <p id="kosong" hidden>Belum ada transaksi.</p>
+
+  <script>
+    const form = document.getElementById('form-transaksi');
+    const pesan = document.getElementById('pesan');
+    const daftar = document.getElementById('daftar');
+    const kosong = document.getElementById('kosong');
+    const rupiah = (n) => 'Rp ' + n.toLocaleString('id-ID');
+
+    form.elements.tanggal.value = new Date().toISOString().slice(0, 10);
+
+    function sel(tag, text, cls) {
+      const el = document.createElement(tag);
+      el.textContent = text;
+      if (cls) el.className = cls;
+      return el;
+    }
+
+    function render(items) {
+      daftar.replaceChildren();
+      let masuk = 0, keluar = 0;
+      items.slice().sort((a, b) => b.tanggal.localeCompare(a.tanggal) || b.id - a.id).forEach((t) => {
+        if (t.jenis === 'pemasukan') masuk += t.jumlah; else keluar += t.jumlah;
+        const tr = document.createElement('tr');
+        tr.append(
+          sel('td', t.tanggal),
+          sel('td', t.jenis === 'pemasukan' ? 'Pemasukan' : 'Pengeluaran', t.jenis),
+          sel('td', t.kategori || '-'),
+          sel('td', t.keterangan),
+          sel('td', rupiah(t.jumlah), 'angka')
+        );
+        const aksi = document.createElement('td');
+        const hapus = sel('button', 'Hapus');
+        hapus.type = 'button';
+        hapus.addEventListener('click', () => hapusTransaksi(t.id));
+        aksi.append(hapus);
+        tr.append(aksi);
+        daftar.append(tr);
+      });
+      kosong.hidden = items.length > 0;
+      document.getElementById('total-pemasukan').textContent = rupiah(masuk);
+      document.getElementById('total-pengeluaran').textContent = rupiah(keluar);
+      document.getElementById('saldo').textContent = rupiah(masuk - keluar);
+    }
+
+    async function muat() {
+      const res = await fetch('/api/transaksi');
+      render(await res.json());
+    }
+
+    async function hapusTransaksi(id) {
+      if (!confirm('Hapus transaksi ini?')) return;
+      await fetch('/api/transaksi/' + id, { method: 'DELETE' });
+      muat();
+    }
+
+    form.addEventListener('submit', async (e) => {
+      e.preventDefault();
+      pesan.textContent = '';
+      const data = new FormData(form);
+      const res = await fetch('/api/transaksi', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          tanggal: data.get('tanggal'),
+          jenis: data.get('jenis'),
+          kategori: data.get('kategori'),
+          keterangan: data.get('keterangan'),
+          jumlah: Number(data.get('jumlah'))
+        })
+      });
+      if (!res.ok) {
+        pesan.textContent = (await res.json()).error || 'Gagal menyimpan transaksi';
+        return;
+      }
+      form.elements.kategori.value = '';
+      form.elements.keterangan.value = '';
+      form.elements.jumlah.value = '';
+      muat();
+    });
+
+    muat();
+  </script>
+</body>
+</html>
