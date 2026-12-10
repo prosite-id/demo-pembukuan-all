@@ -25,10 +25,15 @@
   </div>
   <script>
     const rp = n => 'Rp ' + n.toLocaleString('id-ID');
-    fetch('/api/ringkasan').then(r => r.json()).then(d => {
+    fetch('/api/ringkasan').then(r => {
+      if (!r.ok) throw new Error('gagal memuat ringkasan');
+      return r.json();
+    }).then(d => {
       for (const k of ['pemasukan', 'pengeluaran', 'saldo']) document.getElementById(k).textContent = rp(d[k]);
       document.getElementById('jumlah_transaksi').textContent = d.jumlah_transaksi;
-    }).catch(() => {});
+    }).catch(() => {
+      document.getElementById('ringkasan').insertAdjacentHTML('afterend', '<p>Gagal memuat ringkasan.</p>');
+    });
   </script>
 </body>
 </html>

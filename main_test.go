@@ -33,8 +33,45 @@ func TestRingkasan(t *testing.T) {
 
 func TestRingkasanKosong(t *testing.T) {
 	t.Setenv("DATA_DIR", t.TempDir())
-	if got := hitungRingkasan(); got != (ringkasan{}) {
-		t.Fatalf("expected zero, got %+v", got)
+	got, err := hitungRingkasan()
+	if err != nil || got != (ringkasan{}) {
+		t.Fatalf("expected zero, got %+v, %v", got, err)
+	}
+}
+
+func TestRingkasanJenisTakDikenalDilewati(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("DATA_DIR", dir)
+	data := `[{"jenis":"lain","jumlah":999},{"jenis":"pemasukan","jumlah":50}]`
+	if err := os.WriteFile(filepath.Join(dir, "transaksi.json"), []byte(data), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	got, err := hitungRingkasan()
+	want := ringkasan{Pemasukan: 50, Saldo: 50, JumlahTransaksi: 1}
+	if err != nil || got != want {
+		t.Fatalf("got %+v, %v; want %+v", got, err, want)
+	}
+}
+
+func TestRingkasanDataTidakValid(t *testing.T) {
+	kasus := map[string]string{
+		"json rusak": `[{"jenis":`,
+		"negatif":    `[{"jenis":"pemasukan","jumlah":-5}]`,
+		"luapan":     `[{"jenis":"pemasukan","jumlah":9223372036854775807},{"jenis":"pemasukan","jumlah":1}]`,
+	}
+	for nama, data := range kasus {
+		t.Run(nama, func(t *testing.T) {
+			dir := t.TempDir()
+			t.Setenv("DATA_DIR", dir)
+			if err := os.WriteFile(filepath.Join(dir, "transaksi.json"), []byte(data), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			rec := httptest.NewRecorder()
+			newMux().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/ringkasan", nil))
+			if rec.Code != http.StatusInternalServerError {
+				t.Fatalf("expected 500, got %d", rec.Code)
+			}
+		})
 	}
 }
 
