@@ -19,7 +19,9 @@ func newMux() http.Handler {
 		_, _ = w.Write([]byte(`{"ok":true}`))
 	})
 
-	mux.HandleFunc("POST /api/login", newAuthHandler().login)
+	auth := newAuthHandler()
+	mux.HandleFunc("POST /api/login", auth.login)
+	mux.HandleFunc("POST /api/logout", auth.logout)
 
 	sub, err := fs.Sub(publicFiles, "public")
 	if err != nil {
