@@ -15,9 +15,14 @@ import (
 )
 
 const (
-	backupPrefix      = "backup-"
-	defaultDataDir    = "/tmp/pembukuan-data"
-	minBackupInterval = time.Minute
+	backupPrefix     = "backup-"
+	backupTimeLayout = "20060102-150405.000"
+	defaultDataDir   = "/tmp/pembukuan-data"
+
+	minBackupInterval     = time.Minute
+	defaultBackupInterval = 24 * time.Hour
+	defaultBackupKeep     = 7
+	maxBackupKeep         = 365
 )
 
 // errNoData berarti tidak ada berkas *.json di sumber, sehingga pencadangan dan rotasi dilewati
@@ -51,7 +56,7 @@ func backupData(srcDir, backupDir string, keep int, now time.Time) (string, erro
 	}
 	removeStaleTmp(backupDir)
 
-	name := backupPrefix + now.UTC().Format("20060102-150405.000")
+	name := backupPrefix + now.UTC().Format(backupTimeLayout)
 	tmp := filepath.Join(backupDir, "."+name+".tmp")
 	final := filepath.Join(backupDir, name)
 	if err := os.MkdirAll(tmp, 0o755); err != nil {
@@ -91,6 +96,31 @@ func copyFile(src, dst string) error {
 	return out.Close()
 }
 
+// backupTime mengurai waktu dari nama folder cadangan. Hanya nama berformat persis
+// "backup-<waktu>" yang dikenali, agar folder milik pihak lain tidak ikut dihapus.
+func backupTime(name string) (time.Time, bool) {
+	rest, ok := strings.CutPrefix(name, backupPrefix)
+	if !ok {
+		return time.Time{}, false
+	}
+	t, err := time.Parse(backupTimeLayout, rest)
+	return t, err == nil
+}
+
+// isStaleTmp mengenali folder sementara berformat "." + nama cadangan + ".tmp".
+func isStaleTmp(name string) bool {
+	rest, ok := strings.CutPrefix(name, ".")
+	if !ok {
+		return false
+	}
+	rest, ok = strings.CutSuffix(rest, ".tmp")
+	if !ok {
+		return false
+	}
+	_, ok = backupTime(rest)
+	return ok
+}
+
 // removeStaleTmp menghapus folder sementara sisa pencadangan yang terputus.
 func removeStaleTmp(backupDir string) {
 	entries, err := os.ReadDir(backupDir)
@@ -98,28 +128,36 @@ func removeStaleTmp(backupDir string) {
 		return
 	}
 	for _, e := range entries {
-		n := e.Name()
-		if e.IsDir() && strings.HasPrefix(n, "."+backupPrefix) && strings.HasSuffix(n, ".tmp") {
-			_ = os.RemoveAll(filepath.Join(backupDir, n))
+		if e.IsDir() && isStaleTmp(e.Name()) {
+			_ = os.RemoveAll(filepath.Join(backupDir, e.Name()))
 		}
 	}
+}
+
+// listBackups mengembalikan nama folder cadangan yang valid, terurut dari yang terlama.
+func listBackups(backupDir string) ([]string, error) {
+	entries, err := os.ReadDir(backupDir)
+	if err != nil {
+		return nil, err
+	}
+	var names []string
+	for _, e := range entries {
+		if _, ok := backupTime(e.Name()); ok && e.IsDir() {
+			names = append(names, e.Name())
+		}
+	}
+	sort.Strings(names) // nama berurutan menurut waktu
+	return names, nil
 }
 
 func pruneBackups(backupDir string, keep int) error {
 	if keep <= 0 {
 		return nil
 	}
-	entries, err := os.ReadDir(backupDir)
+	names, err := listBackups(backupDir)
 	if err != nil {
 		return err
 	}
-	var names []string
-	for _, e := range entries {
-		if e.IsDir() && strings.HasPrefix(e.Name(), backupPrefix) {
-			names = append(names, e.Name())
-		}
-	}
-	sort.Strings(names) // nama berurutan menurut waktu
 	for len(names) > keep {
 		if err := os.RemoveAll(filepath.Join(backupDir, names[0])); err != nil {
 			return err
@@ -127,6 +165,41 @@ func pruneBackups(backupDir string, keep int) error {
 		names = names[1:]
 	}
 	return nil
+}
+
+// parseInterval mengurai BACKUP_INTERVAL. Kosong/tidak valid/negatif -> default;
+// "0" -> 0 (nonaktif); di bawah minimum -> dibulatkan ke minimum.
+func parseInterval(v string) time.Duration {
+	if v == "" {
+		return defaultBackupInterval
+	}
+	d, err := time.ParseDuration(v)
+	switch {
+	case err != nil || d < 0:
+		log.Printf("BACKUP_INTERVAL tidak valid (%q), pakai %s", v, defaultBackupInterval)
+		return defaultBackupInterval
+	case d > 0 && d < minBackupInterval:
+		log.Printf("BACKUP_INTERVAL %s di bawah minimum, pakai %s", d, minBackupInterval)
+		return minBackupInterval
+	}
+	return d
+}
+
+// parseKeep mengurai BACKUP_KEEP. Tidak valid -> default; di atas maksimum -> dibulatkan.
+func parseKeep(v string) int {
+	if v == "" {
+		return defaultBackupKeep
+	}
+	n, err := strconv.Atoi(v)
+	switch {
+	case err != nil || n < 1:
+		log.Printf("BACKUP_KEEP tidak valid (%q), pakai %d", v, defaultBackupKeep)
+		return defaultBackupKeep
+	case n > maxBackupKeep:
+		log.Printf("BACKUP_KEEP %d di atas maksimum, pakai %d", n, maxBackupKeep)
+		return maxBackupKeep
+	}
+	return n
 }
 
 // startBackupsFromEnv memulai pencadangan berkala di goroutine latar belakang
@@ -137,31 +210,12 @@ func startBackupsFromEnv() {
 	if backupDir == "" {
 		backupDir = filepath.Join(dataDir, "backups")
 	}
-	interval := 24 * time.Hour
-	if v := os.Getenv("BACKUP_INTERVAL"); v != "" {
-		d, err := time.ParseDuration(v)
-		if err != nil {
-			log.Printf("BACKUP_INTERVAL tidak valid (%q), pakai %s", v, interval)
-		} else if d > 0 && d < minBackupInterval {
-			log.Printf("BACKUP_INTERVAL %s di bawah minimum %s, pakai %s", d, minBackupInterval, interval)
-		} else {
-			interval = d
-		}
-	}
-	if interval <= 0 {
+	interval := parseInterval(os.Getenv("BACKUP_INTERVAL"))
+	if interval == 0 {
 		log.Print("backup otomatis dinonaktifkan")
 		return
 	}
-	keep := 7
-	if v := os.Getenv("BACKUP_KEEP"); v != "" {
-		n, err := strconv.Atoi(v)
-		if err != nil || n < 1 {
-			log.Printf("BACKUP_KEEP tidak valid (%q), pakai %d", v, keep)
-		} else {
-			keep = n
-		}
-	}
-	go runBackups(context.Background(), dataDir, backupDir, interval, keep)
+	go runBackups(context.Background(), dataDir, backupDir, interval, parseKeep(os.Getenv("BACKUP_KEEP")))
 }
 
 func runBackupOnce(srcDir, backupDir string, keep int, now time.Time) {
@@ -176,9 +230,32 @@ func runBackupOnce(srcDir, backupDir string, keep int, now time.Time) {
 	}
 }
 
-// runBackups mencadangkan sekali saat dimulai, lalu setiap interval sampai ctx dibatalkan.
+// initialDelay menghitung jeda sampai cadangan pertama: 0 bila belum ada cadangan,
+// selain itu sisa interval sejak cadangan terbaru. Dengan begitu restart/deploy berulang
+// tidak membuat cadangan baru yang menggeser riwayat lewat rotasi.
+func initialDelay(backupDir string, interval time.Duration, now time.Time) time.Duration {
+	names, err := listBackups(backupDir)
+	if err != nil || len(names) == 0 {
+		return 0
+	}
+	last, _ := backupTime(names[len(names)-1])
+	if d := interval - now.Sub(last); d > 0 {
+		return d
+	}
+	return 0
+}
+
+// runBackups mencadangkan saat jatuh tempo (langsung bila belum ada cadangan atau yang
+// terbaru sudah lebih tua dari interval), lalu setiap interval sampai ctx dibatalkan.
 func runBackups(ctx context.Context, srcDir, backupDir string, interval time.Duration, keep int) {
-	runBackupOnce(srcDir, backupDir, keep, time.Now())
+	first := time.NewTimer(initialDelay(backupDir, interval, time.Now()))
+	defer first.Stop()
+	select {
+	case <-ctx.Done():
+		return
+	case now := <-first.C:
+		runBackupOnce(srcDir, backupDir, keep, now)
+	}
 	t := time.NewTicker(interval)
 	defer t.Stop()
 	for {

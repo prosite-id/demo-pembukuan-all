@@ -107,6 +107,106 @@ func TestBackupDataPrunesOldest(t *testing.T) {
 	}
 }
 
+func TestPruneAndCleanupOnlyTouchValidNames(t *testing.T) {
+	src, dst := t.TempDir(), t.TempDir()
+	writeJSON(t, src)
+	foreign := []string{"backup-milik-orang-lain", "backup-", ".backup-x.tmp", "laporan"}
+	for _, n := range foreign {
+		if err := os.MkdirAll(filepath.Join(dst, n), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	base := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	for i := 0; i < 3; i++ {
+		if _, err := backupData(src, dst, 1, base.Add(time.Duration(i)*time.Hour)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, n := range foreign {
+		if _, err := os.Stat(filepath.Join(dst, n)); err != nil {
+			t.Fatalf("folder %q tidak boleh dihapus: %v", n, err)
+		}
+	}
+	names, err := listBackups(dst)
+	if err != nil || len(names) != 1 {
+		t.Fatalf("diharapkan 1 cadangan valid, dapat %v, %v", names, err)
+	}
+}
+
+func TestInitialDelay(t *testing.T) {
+	dst := t.TempDir()
+	now := time.Date(2026, 1, 2, 12, 0, 0, 0, time.UTC)
+	if d := initialDelay(dst, time.Hour, now); d != 0 {
+		t.Fatalf("tanpa cadangan harus langsung, dapat %s", d)
+	}
+	if err := os.MkdirAll(filepath.Join(dst, "backup-20260102-114000.000"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if d := initialDelay(dst, time.Hour, now); d != 40*time.Minute {
+		t.Fatalf("sisa interval salah: %s", d)
+	}
+	if d := initialDelay(dst, 10*time.Minute, now); d != 0 {
+		t.Fatalf("cadangan kedaluwarsa harus langsung, dapat %s", d)
+	}
+}
+
+func TestRunBackupsSkipsStartupWhenRecentBackupExists(t *testing.T) {
+	src, dst := t.TempDir(), t.TempDir()
+	writeJSON(t, src)
+	recent := "backup-" + time.Now().UTC().Format(backupTimeLayout)
+	if err := os.MkdirAll(filepath.Join(dst, recent), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		runBackups(ctx, src, dst, time.Hour, 1)
+		close(done)
+	}()
+	time.Sleep(100 * time.Millisecond)
+	cancel()
+	<-done
+
+	names, err := listBackups(dst)
+	if err != nil || len(names) != 1 || names[0] != recent {
+		t.Fatalf("cadangan terbaru tidak boleh tergeser saat startup: %v, %v", names, err)
+	}
+}
+
+func TestParseInterval(t *testing.T) {
+	cases := map[string]time.Duration{
+		"":    defaultBackupInterval,
+		"abc": defaultBackupInterval,
+		"-5m": defaultBackupInterval,
+		"0":   0,
+		"1ms": minBackupInterval,
+		"30s": minBackupInterval,
+		"1m":  time.Minute,
+		"6h":  6 * time.Hour,
+	}
+	for in, want := range cases {
+		if got := parseInterval(in); got != want {
+			t.Errorf("parseInterval(%q) = %s, want %s", in, got, want)
+		}
+	}
+}
+
+func TestParseKeep(t *testing.T) {
+	cases := map[string]int{
+		"":     defaultBackupKeep,
+		"x":    defaultBackupKeep,
+		"0":    defaultBackupKeep,
+		"3":    3,
+		"1000": maxBackupKeep,
+	}
+	for in, want := range cases {
+		if got := parseKeep(in); got != want {
+			t.Errorf("parseKeep(%q) = %d, want %d", in, got, want)
+		}
+	}
+}
+
 func TestRunBackupsStopsOnCancel(t *testing.T) {
 	src, dst := t.TempDir(), t.TempDir()
 	writeJSON(t, src)
