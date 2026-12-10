@@ -1,0 +1,91 @@
+<!doctype html>
+<html lang="id">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Daftar Transaksi - Website Pembukuan</title>
+  <style>
+    body { font-family: system-ui, sans-serif; margin: 2rem auto; max-width: 960px; padding: 0 1rem; color: #1f2937; }
+    h1 { margin-bottom: 0.25rem; }
+    .filter { display: flex; gap: 0.5rem; flex-wrap: wrap; margin: 1rem 0; }
+    .filter input, .filter select, .filter button { padding: 0.4rem 0.6rem; font: inherit; }
+    .ringkasan { display: flex; gap: 1.5rem; flex-wrap: wrap; margin-bottom: 1rem; }
+    .ringkasan div { color: #4b5563; }
+    .ringkasan strong { display: block; color: #1f2937; }
+    table { width: 100%; border-collapse: collapse; }
+    th, td { padding: 0.5rem; border-bottom: 1px solid #e5e7eb; text-align: left; }
+    td.jumlah, th.jumlah { text-align: right; }
+    .pemasukan { color: #047857; }
+    .pengeluaran { color: #b91c1c; }
+    #status { color: #4b5563; margin: 0.5rem 0; }
+  </style>
+</head>
+<body>
+  <p><a href="/">&larr; Beranda</a></p>
+  <h1>Daftar Transaksi</h1>
+
+  <form class="filter" id="filter">
+    <input type="search" id="q" name="q" placeholder="Cari keterangan" aria-label="Cari keterangan" />
+    <select id="jenis" name="jenis" aria-label="Jenis transaksi">
+      <option value="">Semua jenis</option>
+      <option value="pemasukan">Pemasukan</option>
+      <option value="pengeluaran">Pengeluaran</option>
+    </select>
+    <button type="submit">Terapkan</button>
+  </form>
+
+  <div class="ringkasan">
+    <div>Total pemasukan<strong id="total-pemasukan">-</strong></div>
+    <div>Total pengeluaran<strong id="total-pengeluaran">-</strong></div>
+    <div>Saldo<strong id="saldo">-</strong></div>
+  </div>
+
+  <p id="status" role="status"></p>
+  <table>
+    <thead>
+      <tr><th>Tanggal</th><th>Keterangan</th><th>Jenis</th><th class="jumlah">Jumlah</th></tr>
+    </thead>
+    <tbody id="daftar"></tbody>
+  </table>
+
+  <script>
+    const rupiah = new Intl.NumberFormat('id-ID', { style: 'currency', currency: 'IDR', maximumFractionDigits: 0 });
+    const $ = (id) => document.getElementById(id);
+
+    function sel(text, className) {
+      const td = document.createElement('td');
+      td.textContent = text;
+      if (className) td.className = className;
+      return td;
+    }
+
+    async function muat() {
+      const params = new URLSearchParams();
+      if ($('q').value.trim()) params.set('q', $('q').value.trim());
+      if ($('jenis').value) params.set('jenis', $('jenis').value);
+      $('status').textContent = 'Memuat...';
+      try {
+        const res = await fetch('/api/transactions?' + params);
+        if (!res.ok) throw new Error('HTTP ' + res.status);
+        const data = await res.json();
+        const tbody = $('daftar');
+        tbody.replaceChildren();
+        for (const t of data.transaksi) {
+          const tr = document.createElement('tr');
+          tr.append(sel(t.tanggal), sel(t.keterangan), sel(t.jenis, t.jenis), sel(rupiah.format(t.jumlah), 'jumlah ' + t.jenis));
+          tbody.append(tr);
+        }
+        $('total-pemasukan').textContent = rupiah.format(data.total_pemasukan);
+        $('total-pengeluaran').textContent = rupiah.format(data.total_pengeluaran);
+        $('saldo').textContent = rupiah.format(data.saldo);
+        $('status').textContent = data.transaksi.length ? '' : 'Belum ada transaksi.';
+      } catch (err) {
+        $('status').textContent = 'Gagal memuat transaksi.';
+      }
+    }
+
+    $('filter').addEventListener('submit', (e) => { e.preventDefault(); muat(); });
+    muat();
+  </script>
+</body>
+</html>
