@@ -1,0 +1,60 @@
+<!doctype html>
+<html lang="id">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Masuk - Website Pembukuan</title>
+  <style>
+    body { font-family: system-ui, sans-serif; margin: 2rem auto; max-width: 360px; padding: 0 1rem; color: #1f2937; }
+    h1 { margin-bottom: 0.25rem; }
+    label { display: block; margin-top: 1rem; font-weight: 600; }
+    input { width: 100%; box-sizing: border-box; padding: 0.5rem; margin-top: 0.25rem; }
+    button { margin-top: 1.5rem; width: 100%; padding: 0.6rem; }
+    #error { color: #b91c1c; min-height: 1.25rem; margin-top: 1rem; }
+  </style>
+</head>
+<body>
+  <h1>Masuk</h1>
+  <form id="login-form" novalidate>
+    <label for="username">Username</label>
+    <input id="username" name="username" type="text" autocomplete="username" required />
+    <label for="password">Password</label>
+    <input id="password" name="password" type="password" autocomplete="current-password" required />
+    <p id="error" role="alert"></p>
+    <button type="submit">Masuk</button>
+  </form>
+  <script>
+    const form = document.getElementById('login-form');
+    const errorEl = document.getElementById('error');
+    form.addEventListener('submit', async (e) => {
+      e.preventDefault();
+      errorEl.textContent = '';
+      const username = form.username.value.trim();
+      const password = form.password.value;
+      if (!username || !password) {
+        errorEl.textContent = 'Username dan password wajib diisi.';
+        return;
+      }
+      const button = form.querySelector('button');
+      button.disabled = true;
+      try {
+        const res = await fetch('/api/login', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ username, password }),
+        });
+        const data = await res.json().catch(() => ({}));
+        if (res.ok) {
+          window.location.href = '/';
+        } else {
+          errorEl.textContent = data.error || 'Gagal masuk.';
+        }
+      } catch (err) {
+        errorEl.textContent = 'Tidak dapat terhubung ke server.';
+      } finally {
+        button.disabled = false;
+      }
+    });
+  </script>
+</body>
+</html>
