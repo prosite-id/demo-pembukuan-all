@@ -19,6 +19,10 @@ func newMux() http.Handler {
 		_, _ = w.Write([]byte(`{"ok":true}`))
 	})
 
+	st := newStore()
+	mux.HandleFunc("POST /api/transaksi", st.handleTambah)
+	mux.HandleFunc("GET /api/laporan", st.handleLaporan)
+
 	sub, err := fs.Sub(publicFiles, "public")
 	if err != nil {
 		log.Fatal(err)
