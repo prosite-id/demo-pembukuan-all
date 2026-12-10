@@ -11,8 +11,14 @@ import (
 //go:embed public
 var publicFiles embed.FS
 
+// newMux membuat handler dengan penyimpanan auth di memori (dipakai test).
 func newMux() http.Handler {
+	return newMuxWith(newMemoryAuthService())
+}
+
+func newMuxWith(auth *authService) http.Handler {
 	mux := http.NewServeMux()
+	auth.routes(mux)
 	mux.HandleFunc("GET /health", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusOK)
@@ -33,7 +39,16 @@ func main() {
 		port = "8080"
 	}
 	log.Printf("Listening on :%s", port)
-	if err := http.ListenAndServe(":"+port, newMux()); err != nil {
+	dataDir := os.Getenv("DATA_DIR")
+	if dataDir == "" {
+		dataDir = "data"
+	}
+	auth, err := openAuthService(dataDir)
+	if err != nil {
+		log.Fatal(err)
+	}
+	auth.configureFromEnv()
+	if err := http.ListenAndServe(":"+port, newMuxWith(auth)); err != nil {
 		log.Fatal(err)
 	}
 }
