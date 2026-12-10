@@ -93,7 +93,7 @@ func TestTransaksiValidation(t *testing.T) {
 		"keterangan kosong":    `{"tanggal":"2026-12-01","jenis":"pemasukan","keterangan":"  ","jumlah":1}`,
 		"jumlah nol":           `{"tanggal":"2026-12-01","jenis":"pemasukan","keterangan":"x","jumlah":0}`,
 		"jumlah negatif":       `{"tanggal":"2026-12-01","jenis":"pengeluaran","keterangan":"x","jumlah":-5}`,
-		"jumlah di atas batas": `{"tanggal":"2026-12-01","jenis":"pemasukan","keterangan":"x","jumlah":10000000000001}`,
+		"jumlah di atas batas": `{"tanggal":"2026-12-01","jenis":"pemasukan","keterangan":"x","jumlah":100000000001}`,
 		"data sisa":            validBody + `{"x":1}`,
 	}
 	for name, body := range cases {
@@ -109,9 +109,32 @@ func TestTransaksiValidation(t *testing.T) {
 
 func TestTransaksiJumlahMaksimum(t *testing.T) {
 	h := newMux(newMemStore())
-	body := `{"tanggal":"2026-12-01","jenis":"pemasukan","keterangan":"x","jumlah":10000000000000}`
+	body := `{"tanggal":"2026-12-01","jenis":"pemasukan","keterangan":"x","jumlah":100000000000}`
 	if rec := doJSON(t, h, http.MethodPost, "/api/transaksi", body); rec.Code != http.StatusCreated {
 		t.Fatalf("jumlah tepat di batas harus diterima, got %d", rec.Code)
+	}
+}
+
+func TestTotalMaksimumTepatDiJS(t *testing.T) {
+	const maxSafeInteger = 1<<53 - 1
+	if total := int64(maxJumlah) * maxTransaksi; total > maxSafeInteger {
+		t.Fatalf("maxJumlah*maxTransaksi = %d melewati 2^53", total)
+	}
+}
+
+func TestSaveGagalTidakMeninggalkanFileTmp(t *testing.T) {
+	dir := t.TempDir()
+	// Tujuan rename berupa direktori, sehingga rename gagal setelah file tmp ditulis.
+	path := filepath.Join(dir, "transaksi.json")
+	if err := os.MkdirAll(filepath.Join(path, "isi"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	s := newMemStore()
+	if err := s.save(path); err == nil {
+		t.Fatal("save ke tujuan berupa direktori harus gagal")
+	}
+	if _, err := os.Stat(path + ".tmp"); !os.IsNotExist(err) {
+		t.Fatalf("file .tmp tertinggal: %v", err)
 	}
 }
 

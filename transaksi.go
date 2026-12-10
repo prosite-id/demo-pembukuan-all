@@ -25,9 +25,9 @@ const (
 	maxKategori   = 50
 	maxBodyBytes  = 1 << 14
 
-	// maxJumlah (Rp 10 triliun) jauh di bawah 2^53 sehingga penjumlahan di JS
-	// tetap tepat untuk maxTransaksi record.
-	maxJumlah    = 10_000_000_000_000
+	// maxJumlah (Rp 100 miliar) × maxTransaksi = 1e15 < 2^53 (~9,007e15),
+	// sehingga total/saldo hasil penjumlahan di JS tetap tepat.
+	maxJumlah    = 100_000_000_000
 	maxTransaksi = 10000
 
 	dirPerm  = 0o700
@@ -156,9 +156,14 @@ func (s *store) save(path string) error {
 	}
 	tmp := path + ".tmp"
 	if err := os.WriteFile(tmp, b, filePerm); err != nil {
+		_ = os.Remove(tmp)
 		return err
 	}
-	return os.Rename(tmp, path)
+	if err := os.Rename(tmp, path); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	return nil
 }
 
 func (s *store) list() []Transaksi {
