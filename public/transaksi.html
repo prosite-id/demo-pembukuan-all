@@ -18,6 +18,8 @@
     .pemasukan { color: #047857; }
     .pengeluaran { color: #b91c1c; }
     #status { color: #4b5563; margin: 0.5rem 0; }
+    .halaman { display: flex; gap: 0.75rem; align-items: center; margin: 0.5rem 0; }
+    .halaman button { padding: 0.4rem 0.6rem; font: inherit; }
   </style>
 </head>
 <body>
@@ -41,6 +43,11 @@
   </div>
 
   <p id="status" role="status"></p>
+  <div class="halaman">
+    <button type="button" id="sebelumnya">&larr; Sebelumnya</button>
+    <span id="info-halaman"></span>
+    <button type="button" id="berikutnya">Berikutnya &rarr;</button>
+  </div>
   <table>
     <thead>
       <tr><th>Tanggal</th><th>Keterangan</th><th>Jenis</th><th class="jumlah">Jumlah</th></tr>
@@ -59,8 +66,11 @@
       return td;
     }
 
+    const perHalaman = 50;
+    let offset = 0;
+
     async function muat() {
-      const params = new URLSearchParams();
+      const params = new URLSearchParams({ limit: perHalaman, offset });
       if ($('q').value.trim()) params.set('q', $('q').value.trim());
       if ($('jenis').value) params.set('jenis', $('jenis').value);
       $('status').textContent = 'Memuat...';
@@ -78,13 +88,19 @@
         $('total-pemasukan').textContent = rupiah.format(data.total_pemasukan);
         $('total-pengeluaran').textContent = rupiah.format(data.total_pengeluaran);
         $('saldo').textContent = rupiah.format(data.saldo);
-        $('status').textContent = data.transaksi.length ? '' : 'Belum ada transaksi.';
+        $('status').textContent = data.total ? '' : 'Belum ada transaksi.';
+        const akhir = data.offset + data.transaksi.length;
+        $('info-halaman').textContent = data.total ? (data.offset + 1) + '-' + akhir + ' dari ' + data.total : '';
+        $('sebelumnya').disabled = data.offset === 0;
+        $('berikutnya').disabled = akhir >= data.total;
       } catch (err) {
         $('status').textContent = 'Gagal memuat transaksi.';
       }
     }
 
-    $('filter').addEventListener('submit', (e) => { e.preventDefault(); muat(); });
+    $('filter').addEventListener('submit', (e) => { e.preventDefault(); offset = 0; muat(); });
+    $('sebelumnya').addEventListener('click', () => { offset = Math.max(0, offset - perHalaman); muat(); });
+    $('berikutnya').addEventListener('click', () => { offset += perHalaman; muat(); });
     muat();
   </script>
 </body>
