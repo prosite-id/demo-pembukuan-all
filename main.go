@@ -32,6 +32,7 @@ func main() {
 	if port == "" {
 		port = "8080"
 	}
+	startBackupsFromEnv()
 	log.Printf("Listening on :%s", port)
 	if err := http.ListenAndServe(":"+port, newMux()); err != nil {
 		log.Fatal(err)
