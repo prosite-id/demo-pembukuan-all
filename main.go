@@ -12,7 +12,12 @@ import (
 var publicFiles embed.FS
 
 func newMux() http.Handler {
+	return newMuxWithStore(newTransaksiStore(""))
+}
+
+func newMuxWithStore(store *transaksiStore) http.Handler {
 	mux := http.NewServeMux()
+	registerTransaksiRoutes(mux, store)
 	mux.HandleFunc("GET /health", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusOK)
@@ -32,8 +37,13 @@ func main() {
 	if port == "" {
 		port = "8080"
 	}
+	dataDir := os.Getenv("DATA_DIR")
+	if dataDir == "" {
+		dataDir = "data"
+	}
+	store := newTransaksiStore(dataDir)
 	log.Printf("Listening on :%s", port)
-	if err := http.ListenAndServe(":"+port, newMux()); err != nil {
+	if err := http.ListenAndServe(":"+port, newMuxWithStore(store)); err != nil {
 		log.Fatal(err)
 	}
 }
