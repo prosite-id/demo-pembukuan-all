@@ -12,7 +12,22 @@ import (
 var publicFiles embed.FS
 
 func newMux() http.Handler {
+	return newMuxWithTokens(parseTokens(os.Getenv("API_TOKENS")))
+}
+
+func newMuxWithTokens(tokens map[string]string) http.Handler {
 	mux := http.NewServeMux()
+	anyRole := requireRole(tokens, RoleViewer, RoleAccountant, RoleAdmin)
+	adminOnly := requireRole(tokens, RoleAdmin)
+	mux.Handle("GET /api/me", anyRole(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		role, _ := roleOf(tokens, r)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"role":"` + role + `"}`))
+	})))
+	mux.Handle("GET /api/admin/ping", adminOnly(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	})))
 	mux.HandleFunc("GET /health", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusOK)
