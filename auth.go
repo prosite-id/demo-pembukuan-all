@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"crypto/hmac"
 	"crypto/rand"
 	"crypto/sha256"
@@ -10,23 +11,36 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log"
+	"net"
 	"net/http"
 	"net/mail"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
+	"unicode"
+	"unicode/utf8"
 )
 
 const (
-	sessionCookie  = "pembukuan_session"
-	sessionTTL     = 24 * time.Hour
-	minPasswordLen = 8
-	maxPasswordLen = 128
-	maxBodyBytes   = 16 << 10
+	sessionCookie      = "pembukuan_session"
+	sessionTTL         = 24 * time.Hour
+	maxSessionsPerUser = 5
+	minPasswordLen     = 8
+	maxPasswordLen     = 128
+	maxNamaRunes       = 100
+	maxEmailLen        = 254
+	maxBodyBytes       = 16 << 10
+
+	loginIPLimit    = 30 // percobaan login per IP per menit
+	loginFailLimit  = 5  // login gagal per email per 15 menit sebelum dikunci sementara
+	registerLimit   = 10 // pendaftaran per IP per jam
+	hashWaitDefault = 5 * time.Second
 )
 
 // pbkdf2Iterations dapat diturunkan di test agar cepat; nilainya disimpan di dalam hash.
@@ -49,51 +63,180 @@ type authData struct {
 	Sessions map[string]sessionRec `json:"sessions"` // kunci: sha256 token sesi
 }
 
+// rateLimiter menghitung kejadian per kunci dalam jendela waktu geser.
+type rateLimiter struct {
+	mu     sync.Mutex
+	limit  int
+	window time.Duration
+	hits   map[string][]time.Time
+	now    func() time.Time
+}
+
+func newRateLimiter(limit int, window time.Duration, now func() time.Time) *rateLimiter {
+	return &rateLimiter{limit: limit, window: window, hits: map[string][]time.Time{}, now: now}
+}
+
+func (l *rateLimiter) pruneLocked(key string) []time.Time {
+	now := l.now()
+	if len(l.hits) > 10000 {
+		for k := range l.hits {
+			l.pruneKeyLocked(k, now)
+		}
+	}
+	return l.pruneKeyLocked(key, now)
+}
+
+func (l *rateLimiter) pruneKeyLocked(key string, now time.Time) []time.Time {
+	h := l.hits[key]
+	i := 0
+	for i < len(h) && !h[i].After(now.Add(-l.window)) {
+		i++
+	}
+	h = h[i:]
+	if len(h) == 0 {
+		delete(l.hits, key)
+		return nil
+	}
+	l.hits[key] = h
+	return h
+}
+
+// allow mencatat satu kejadian; false bila batas sudah tercapai.
+func (l *rateLimiter) allow(key string) bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	h := l.pruneLocked(key)
+	if len(h) >= l.limit {
+		return false
+	}
+	l.hits[key] = append(h, l.now())
+	return true
+}
+
+func (l *rateLimiter) blocked(key string) bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return len(l.pruneLocked(key)) >= l.limit
+}
+
+func (l *rateLimiter) record(key string) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.hits[key] = append(l.pruneLocked(key), l.now())
+}
+
+func (l *rateLimiter) reset(key string) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	delete(l.hits, key)
+}
+
 // authService menyimpan pengguna dan sesi; bila path kosong hanya di memori.
 type authService struct {
 	mu   sync.Mutex
 	path string
 	data authData
 	now  func() time.Time
+
+	loginIP    *rateLimiter
+	loginFail  *rateLimiter
+	registerIP *rateLimiter
+
+	hashSem  chan struct{} // membatasi hashing PBKDF2 yang berjalan bersamaan
+	hashWait time.Duration
+
+	secureCookie bool // paksa atribut Secure pada cookie (COOKIE_SECURE)
+	trustProxy   bool // percaya X-Forwarded-For dari proxy (TRUST_PROXY)
+}
+
+func newMemoryAuthService() *authService {
+	s := &authService{now: time.Now, hashWait: hashWaitDefault}
+	s.data = authData{Users: map[string]userRec{}, Sessions: map[string]sessionRec{}}
+	now := func() time.Time { return s.now() }
+	s.loginIP = newRateLimiter(loginIPLimit, time.Minute, now)
+	s.loginFail = newRateLimiter(loginFailLimit, 15*time.Minute, now)
+	s.registerIP = newRateLimiter(registerLimit, time.Hour, now)
+	s.hashSem = make(chan struct{}, runtime.NumCPU())
+	return s
+}
+
+// newAuthService memuat path. Berkas yang tidak bisa dibaca menghasilkan error; berkas yang
+// isinya rusak dipindahkan ke <path>.corrupt-<waktu> agar tidak tertimpa, lalu mulai kosong.
+func newAuthService(path string) (*authService, error) {
+	s := newMemoryAuthService()
+	s.path = path
+	b, err := os.ReadFile(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return s, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("auth: membaca %s: %w", path, err)
+	}
+	var d authData
+	if err := json.Unmarshal(b, &d); err != nil {
+		backup := fmt.Sprintf("%s.corrupt-%d", path, time.Now().Unix())
+		if rerr := os.Rename(path, backup); rerr != nil {
+			return nil, fmt.Errorf("auth: %s rusak (%v) dan gagal dicadangkan: %w", path, err, rerr)
+		}
+		log.Printf("auth: %s rusak (%v); dicadangkan ke %s, memulai data kosong", path, err, backup)
+		return s, nil
+	}
+	if d.Users != nil {
+		s.data.Users = d.Users
+	}
+	if d.Sessions != nil {
+		s.data.Sessions = d.Sessions
+	}
+	return s, nil
+}
+
+// ensureDir membuat dir; bila strict, dir harus nyata (bukan symlink) dan privat milik proses ini.
+func ensureDir(dir string, strict bool) error {
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return err
+	}
+	if !strict {
+		return nil
+	}
+	fi, err := os.Lstat(dir)
+	if err != nil {
+		return err
+	}
+	if !fi.IsDir() {
+		return fmt.Errorf("%s bukan direktori", dir)
+	}
+	// chmod gagal bila direktori bukan milik kita (mis. dibuat pengguna lain di /tmp)
+	return os.Chmod(dir, 0o700)
 }
 
 // openAuthService memakai dir, lalu /tmp/pembukuan-data, lalu memori bila tidak bisa ditulis.
-func openAuthService(dir string) *authService {
-	for _, d := range []string{dir, filepath.Join(os.TempDir(), "pembukuan-data")} {
-		if d == "" {
+// Error dikembalikan bila berkas data ada tetapi tidak bisa dibaca atau dicadangkan.
+func openAuthService(dir string) (*authService, error) {
+	candidates := []struct {
+		dir    string
+		strict bool
+	}{{dir, false}, {filepath.Join(os.TempDir(), "pembukuan-data"), true}}
+	for _, c := range candidates {
+		if c.dir == "" || ensureDir(c.dir, c.strict) != nil {
 			continue
 		}
-		if err := os.MkdirAll(d, 0o700); err != nil {
-			continue
+		s, err := newAuthService(filepath.Join(c.dir, "auth.json"))
+		if err != nil {
+			return nil, err
 		}
-		s := newAuthService(filepath.Join(d, "auth.json"))
 		if err := s.persistLocked(); err != nil {
 			continue
 		}
-		return s
+		return s, nil
 	}
 	log.Printf("auth: DATA_DIR tidak bisa ditulis, memakai penyimpanan memori")
-	return newAuthService("")
+	return newMemoryAuthService(), nil
 }
 
-func newAuthService(path string) *authService {
-	s := &authService{path: path, now: time.Now}
-	s.data = authData{Users: map[string]userRec{}, Sessions: map[string]sessionRec{}}
-	if path != "" {
-		if b, err := os.ReadFile(path); err == nil {
-			var d authData
-			if json.Unmarshal(b, &d) == nil {
-				s.data = d
-			}
-		}
-		if s.data.Users == nil {
-			s.data.Users = map[string]userRec{}
-		}
-		if s.data.Sessions == nil {
-			s.data.Sessions = map[string]sessionRec{}
-		}
-	}
-	return s
+// configureFromEnv membaca COOKIE_SECURE dan TRUST_PROXY.
+func (s *authService) configureFromEnv() {
+	s.secureCookie = os.Getenv("COOKIE_SECURE") == "true"
+	s.trustProxy = os.Getenv("TRUST_PROXY") == "true"
 }
 
 func (s *authService) persistLocked() error {
@@ -183,12 +326,40 @@ func hashToken(token string) string {
 var (
 	errEmailTaken = errors.New("email sudah terdaftar")
 	errBadLogin   = errors.New("email atau kata sandi salah")
+	errBusy       = errors.New("server sedang sibuk, coba lagi")
+	errStore      = errors.New("gagal menyimpan data")
 )
 
-func (s *authService) register(email, nama, password string) (userRec, error) {
-	hash, err := hashPassword(password)
-	if err != nil {
+// withHashSlot menjalankan fn (hashing PBKDF2) setelah mendapat slot dari semaphore.
+func (s *authService) withHashSlot(ctx context.Context, fn func()) error {
+	t := time.NewTimer(s.hashWait)
+	defer t.Stop()
+	select {
+	case s.hashSem <- struct{}{}:
+	case <-ctx.Done():
+		return errBusy
+	case <-t.C:
+		return errBusy
+	}
+	defer func() { <-s.hashSem }()
+	fn()
+	return nil
+}
+
+func (s *authService) register(ctx context.Context, email, nama, password string) (userRec, error) {
+	s.mu.Lock()
+	_, taken := s.data.Users[email]
+	s.mu.Unlock()
+	if taken { // cek murah sebelum hashing
+		return userRec{}, errEmailTaken
+	}
+	var hash string
+	var herr error
+	if err := s.withHashSlot(ctx, func() { hash, herr = hashPassword(password) }); err != nil {
 		return userRec{}, err
+	}
+	if herr != nil {
+		return userRec{}, herr
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -198,21 +369,29 @@ func (s *authService) register(email, nama, password string) (userRec, error) {
 	u := userRec{Email: email, Nama: nama, PasswordHash: hash, CreatedAt: s.now().UTC()}
 	s.data.Users[email] = u
 	if err := s.persistLocked(); err != nil {
-		log.Printf("auth: gagal menyimpan: %v", err)
+		delete(s.data.Users, email)
+		log.Printf("auth: gagal menyimpan pengguna baru: %v", err)
+		return userRec{}, errStore
 	}
 	return u, nil
 }
 
 // login memverifikasi kredensial dan mengembalikan token sesi mentah (hanya hash-nya yang disimpan).
-func (s *authService) login(email, password string) (string, userRec, error) {
+func (s *authService) login(ctx context.Context, email, password string) (string, userRec, error) {
 	s.mu.Lock()
 	u, ok := s.data.Users[email]
 	s.mu.Unlock()
-	if !ok {
-		burnPassword(password)
-		return "", userRec{}, errBadLogin
+	good := false
+	if err := s.withHashSlot(ctx, func() {
+		if ok {
+			good = verifyPassword(password, u.PasswordHash)
+		} else {
+			burnPassword(password)
+		}
+	}); err != nil {
+		return "", userRec{}, err
 	}
-	if !verifyPassword(password, u.PasswordHash) {
+	if !good {
 		return "", userRec{}, errBadLogin
 	}
 	raw := make([]byte, 32)
@@ -220,23 +399,41 @@ func (s *authService) login(email, password string) (string, userRec, error) {
 		return "", userRec{}, err
 	}
 	token := base64.RawURLEncoding.EncodeToString(raw)
+
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.pruneLocked()
-	s.data.Sessions[hashToken(token)] = sessionRec{Email: email, ExpiresAt: s.now().Add(sessionTTL)}
-	if err := s.persistLocked(); err != nil {
-		log.Printf("auth: gagal menyimpan: %v", err)
-	}
-	return token, u, nil
-}
-
-func (s *authService) pruneLocked() {
+	old := s.data.Sessions
+	next := make(map[string]sessionRec, len(old)+1)
 	now := s.now()
-	for k, v := range s.data.Sessions {
-		if !v.ExpiresAt.After(now) {
-			delete(s.data.Sessions, k)
+	for k, v := range old {
+		if v.ExpiresAt.After(now) {
+			next[k] = v
 		}
 	}
+	for {
+		count, oldestKey := 0, ""
+		for k, v := range next {
+			if v.Email != email {
+				continue
+			}
+			count++
+			if oldestKey == "" || v.ExpiresAt.Before(next[oldestKey].ExpiresAt) {
+				oldestKey = k
+			}
+		}
+		if count < maxSessionsPerUser {
+			break
+		}
+		delete(next, oldestKey)
+	}
+	next[hashToken(token)] = sessionRec{Email: email, ExpiresAt: now.Add(sessionTTL)}
+	s.data.Sessions = next
+	if err := s.persistLocked(); err != nil {
+		s.data.Sessions = old
+		log.Printf("auth: gagal menyimpan sesi: %v", err)
+		return "", userRec{}, errStore
+	}
+	return token, u, nil
 }
 
 func (s *authService) lookup(token string) (userRec, bool) {
@@ -259,23 +456,29 @@ func (s *authService) lookup(token string) (userRec, bool) {
 	return u, ok
 }
 
-func (s *authService) logout(token string) {
+func (s *authService) logout(token string) error {
 	if token == "" {
-		return
+		return nil
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	key := hashToken(token)
-	if _, ok := s.data.Sessions[key]; ok {
-		delete(s.data.Sessions, key)
-		if err := s.persistLocked(); err != nil {
-			log.Printf("auth: gagal menyimpan: %v", err)
-		}
+	sess, ok := s.data.Sessions[key]
+	if !ok {
+		return nil
 	}
+	delete(s.data.Sessions, key)
+	if err := s.persistLocked(); err != nil {
+		s.data.Sessions[key] = sess
+		log.Printf("auth: gagal menyimpan logout: %v", err)
+		return errStore
+	}
+	return nil
 }
 
 func writeJSON(w http.ResponseWriter, status int, v any) {
 	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Cache-Control", "no-store")
 	w.WriteHeader(status)
 	_ = json.NewEncoder(w).Encode(v)
 }
@@ -294,7 +497,20 @@ func decodeJSON(w http.ResponseWriter, r *http.Request, dst any) bool {
 		return false
 	}
 	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, maxBodyBytes))
-	if err := dec.Decode(dst); err != nil {
+	dec.DisallowUnknownFields()
+	err := dec.Decode(dst)
+	if err == nil {
+		// tidak boleh ada data sisa setelah objek JSON
+		if _, derr := dec.Token(); derr != io.EOF {
+			err = errors.New("data sisa")
+		}
+	}
+	if err != nil {
+		var tooBig *http.MaxBytesError
+		if errors.As(err, &tooBig) {
+			writeError(w, http.StatusRequestEntityTooLarge, "body terlalu besar")
+			return false
+		}
 		writeError(w, http.StatusBadRequest, "body JSON tidak valid")
 		return false
 	}
@@ -304,10 +520,22 @@ func decodeJSON(w http.ResponseWriter, r *http.Request, dst any) bool {
 func normalizeEmail(raw string) (string, bool) {
 	email := strings.ToLower(strings.TrimSpace(raw))
 	addr, err := mail.ParseAddress(email)
-	if err != nil || addr.Address != email || len(email) > 254 {
+	if err != nil || addr.Address != email || len(email) > maxEmailLen {
 		return "", false
 	}
 	return email, true
+}
+
+func validNama(nama string) bool {
+	if utf8.RuneCountInString(nama) > maxNamaRunes || !utf8.ValidString(nama) {
+		return false
+	}
+	for _, r := range nama {
+		if unicode.IsControl(r) {
+			return false
+		}
+	}
+	return true
 }
 
 func sessionToken(r *http.Request) string {
@@ -318,24 +546,54 @@ func sessionToken(r *http.Request) string {
 	return c.Value
 }
 
-func secureRequest(r *http.Request) bool {
-	return r.TLS != nil || strings.EqualFold(r.Header.Get("X-Forwarded-Proto"), "https")
+func (s *authService) clientIP(r *http.Request) string {
+	if s.trustProxy {
+		// entri paling kanan ditambahkan oleh proxy tepercaya; sisanya bisa dipalsukan klien
+		parts := strings.Split(r.Header.Get("X-Forwarded-For"), ",")
+		if ip := net.ParseIP(strings.TrimSpace(parts[len(parts)-1])); ip != nil {
+			return ip.String()
+		}
+	}
+	host, _, err := net.SplitHostPort(r.RemoteAddr)
+	if err != nil {
+		return r.RemoteAddr
+	}
+	return host
 }
 
-func setSessionCookie(w http.ResponseWriter, r *http.Request, value string, maxAge int) {
+func (s *authService) setSessionCookie(w http.ResponseWriter, r *http.Request, value string, maxAge int) {
+	secure := s.secureCookie || r.TLS != nil || strings.EqualFold(r.Header.Get("X-Forwarded-Proto"), "https")
 	http.SetCookie(w, &http.Cookie{
 		Name:     sessionCookie,
 		Value:    value,
 		Path:     "/",
 		MaxAge:   maxAge,
 		HttpOnly: true,
-		Secure:   secureRequest(r),
+		Secure:   secure,
 		SameSite: http.SameSiteLaxMode,
 	})
 }
 
+func tooManyRequests(w http.ResponseWriter, window time.Duration) {
+	w.Header().Set("Retry-After", strconv.Itoa(int(window.Seconds())))
+	writeError(w, http.StatusTooManyRequests, "terlalu banyak percobaan, coba lagi nanti")
+}
+
+func (s *authService) writeServiceError(w http.ResponseWriter, err error) {
+	if errors.Is(err, errBusy) {
+		w.Header().Set("Retry-After", "5")
+		writeError(w, http.StatusServiceUnavailable, err.Error())
+		return
+	}
+	writeError(w, http.StatusInternalServerError, "terjadi kesalahan")
+}
+
 func (s *authService) routes(mux *http.ServeMux) {
 	mux.HandleFunc("POST /api/auth/register", func(w http.ResponseWriter, r *http.Request) {
+		if !s.registerIP.allow(s.clientIP(r)) {
+			tooManyRequests(w, s.registerIP.window)
+			return
+		}
 		var in struct {
 			Email    string `json:"email"`
 			Nama     string `json:"nama"`
@@ -350,27 +608,31 @@ func (s *authService) routes(mux *http.ServeMux) {
 			return
 		}
 		nama := strings.TrimSpace(in.Nama)
-		if len(nama) > 100 {
-			writeError(w, http.StatusBadRequest, "nama maksimal 100 karakter")
+		if !validNama(nama) {
+			writeError(w, http.StatusBadRequest, fmt.Sprintf("nama maksimal %d karakter dan tanpa karakter kontrol", maxNamaRunes))
 			return
 		}
 		if len(in.Password) < minPasswordLen || len(in.Password) > maxPasswordLen {
 			writeError(w, http.StatusBadRequest, fmt.Sprintf("kata sandi harus %d-%d karakter", minPasswordLen, maxPasswordLen))
 			return
 		}
-		u, err := s.register(email, nama, in.Password)
+		u, err := s.register(r.Context(), email, nama, in.Password)
 		if errors.Is(err, errEmailTaken) {
 			writeError(w, http.StatusConflict, err.Error())
 			return
 		}
 		if err != nil {
-			writeError(w, http.StatusInternalServerError, "terjadi kesalahan")
+			s.writeServiceError(w, err)
 			return
 		}
 		writeJSON(w, http.StatusCreated, publicUser(u))
 	})
 
 	mux.HandleFunc("POST /api/auth/login", func(w http.ResponseWriter, r *http.Request) {
+		if !s.loginIP.allow(s.clientIP(r)) {
+			tooManyRequests(w, s.loginIP.window)
+			return
+		}
 		var in struct {
 			Email    string `json:"email"`
 			Password string `json:"password"`
@@ -379,26 +641,35 @@ func (s *authService) routes(mux *http.ServeMux) {
 			return
 		}
 		email := strings.ToLower(strings.TrimSpace(in.Email))
-		if len(in.Password) > maxPasswordLen {
+		if len(email) > maxEmailLen || len(in.Password) > maxPasswordLen {
 			writeError(w, http.StatusUnauthorized, errBadLogin.Error())
 			return
 		}
-		token, u, err := s.login(email, in.Password)
+		if s.loginFail.blocked(email) { // dicek sebelum hashing agar tidak memakan CPU
+			tooManyRequests(w, s.loginFail.window)
+			return
+		}
+		token, u, err := s.login(r.Context(), email, in.Password)
 		if errors.Is(err, errBadLogin) {
+			s.loginFail.record(email)
 			writeError(w, http.StatusUnauthorized, err.Error())
 			return
 		}
 		if err != nil {
-			writeError(w, http.StatusInternalServerError, "terjadi kesalahan")
+			s.writeServiceError(w, err)
 			return
 		}
-		setSessionCookie(w, r, token, int(sessionTTL.Seconds()))
+		s.loginFail.reset(email)
+		s.setSessionCookie(w, r, token, int(sessionTTL.Seconds()))
 		writeJSON(w, http.StatusOK, publicUser(u))
 	})
 
 	mux.HandleFunc("POST /api/auth/logout", func(w http.ResponseWriter, r *http.Request) {
-		s.logout(sessionToken(r))
-		setSessionCookie(w, r, "", -1)
+		if err := s.logout(sessionToken(r)); err != nil {
+			s.writeServiceError(w, err)
+			return
+		}
+		s.setSessionCookie(w, r, "", -1)
 		writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 	})
 

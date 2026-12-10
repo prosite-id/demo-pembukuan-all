@@ -13,7 +13,7 @@ var publicFiles embed.FS
 
 // newMux membuat handler dengan penyimpanan auth di memori (dipakai test).
 func newMux() http.Handler {
-	return newMuxWith(newAuthService(""))
+	return newMuxWith(newMemoryAuthService())
 }
 
 func newMuxWith(auth *authService) http.Handler {
@@ -43,7 +43,12 @@ func main() {
 	if dataDir == "" {
 		dataDir = "data"
 	}
-	if err := http.ListenAndServe(":"+port, newMuxWith(openAuthService(dataDir))); err != nil {
+	auth, err := openAuthService(dataDir)
+	if err != nil {
+		log.Fatal(err)
+	}
+	auth.configureFromEnv()
+	if err := http.ListenAndServe(":"+port, newMuxWith(auth)); err != nil {
 		log.Fatal(err)
 	}
 }

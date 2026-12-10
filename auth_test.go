@@ -142,7 +142,7 @@ func TestLoginRejectsBadCredentials(t *testing.T) {
 }
 
 func TestSessionExpires(t *testing.T) {
-	a := newAuthService("")
+	a := newMemoryAuthService()
 	now := time.Now()
 	a.now = func() time.Time { return now }
 	h := newMuxWith(a)
@@ -173,12 +173,19 @@ func TestSecureCookieBehindHTTPSProxy(t *testing.T) {
 
 func TestPersistenceAndTokenHashed(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "auth.json")
-	a := newAuthService(path)
+	a, err := newAuthService(path)
+	if err != nil {
+		t.Fatal(err)
+	}
 	h := newMuxWith(a)
 	post(h, "/api/auth/register", regBody)
 	c := sessionCookieOf(t, post(h, "/api/auth/login", `{"email":"budi@example.com","password":"rahasia123"}`))
 
-	h2 := newMuxWith(newAuthService(path))
+	a2, err := newAuthService(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h2 := newMuxWith(a2)
 	if rec := me(h2, c); rec.Code != http.StatusOK {
 		t.Fatalf("sesi tidak bertahan setelah restart: %d", rec.Code)
 	}
@@ -197,7 +204,258 @@ func TestOpenAuthServiceFallsBackToMemory(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Setenv("TMPDIR", filepath.Join(f, "x"))
-	if s := openAuthService(filepath.Join(f, "data")); s.path != "" {
-		t.Fatalf("seharusnya memori, path=%q", s.path)
+	s, err := openAuthService(filepath.Join(f, "data"))
+	if err != nil || s.path != "" {
+		t.Fatalf("seharusnya memori, path=%q err=%v", s.path, err)
+	}
+}
+
+func TestOpenAuthServiceRejectsSymlinkedFallbackDir(t *testing.T) {
+	tmp := t.TempDir()
+	t.Setenv("TMPDIR", tmp)
+	if err := os.Symlink(t.TempDir(), filepath.Join(tmp, "pembukuan-data")); err != nil {
+		t.Skip("symlink tidak didukung:", err)
+	}
+	s, err := openAuthService("")
+	if err != nil || s.path != "" {
+		t.Fatalf("symlink harus ditolak, path=%q err=%v", s.path, err)
+	}
+}
+
+func TestCorruptAuthFileIsBackedUp(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "auth.json")
+	if err := os.WriteFile(path, []byte("{rusak"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	s, err := openAuthService(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(s.data.Users) != 0 {
+		t.Fatal("data seharusnya kosong")
+	}
+	backups, _ := filepath.Glob(path + ".corrupt-*")
+	if len(backups) != 1 {
+		t.Fatalf("berkas rusak harus dicadangkan, ditemukan %v", backups)
+	}
+	if b, _ := os.ReadFile(backups[0]); string(b) != "{rusak" {
+		t.Fatalf("isi cadangan berubah: %q", b)
+	}
+}
+
+func TestUnreadableAuthFileIsError(t *testing.T) {
+	dir := t.TempDir()
+	// auth.json berupa direktori: ReadFile gagal dengan error selain "tidak ada"
+	if err := os.Mkdir(filepath.Join(dir, "auth.json"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := openAuthService(dir); err == nil {
+		t.Fatal("seharusnya error, bukan menimpa berkas")
+	}
+}
+
+// storeFailure membuat penyimpanan gagal menulis: path.tmp dijadikan direktori.
+func storeFailure(t *testing.T) *authService {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "auth.json")
+	a, err := newAuthService(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(path+".tmp", 0o700); err != nil {
+		t.Fatal(err)
+	}
+	return a
+}
+
+func TestRegisterFailsAndRollsBackWhenStoreFails(t *testing.T) {
+	a := storeFailure(t)
+	h := newMuxWith(a)
+	if rec := post(h, "/api/auth/register", regBody); rec.Code != http.StatusInternalServerError {
+		t.Fatalf("want 500, got %d", rec.Code)
+	}
+	if len(a.data.Users) != 0 {
+		t.Fatal("pengguna harus dibatalkan dari memori")
+	}
+}
+
+func TestLoginAndLogoutRollbackWhenStoreFails(t *testing.T) {
+	a := storeFailure(t)
+	a.data.Users["budi@example.com"] = userRec{Email: "budi@example.com", PasswordHash: mustHash(t, "rahasia123")}
+	h := newMuxWith(a)
+	rec := post(h, "/api/auth/login", `{"email":"budi@example.com","password":"rahasia123"}`)
+	if rec.Code != http.StatusInternalServerError || len(rec.Result().Cookies()) != 0 {
+		t.Fatalf("login: %d cookies=%v", rec.Code, rec.Result().Cookies())
+	}
+	if len(a.data.Sessions) != 0 {
+		t.Fatal("sesi harus dibatalkan")
+	}
+
+	a.data.Sessions[hashToken("tok")] = sessionRec{Email: "budi@example.com", ExpiresAt: time.Now().Add(time.Hour)}
+	rec = post(h, "/api/auth/logout", `{}`, &http.Cookie{Name: sessionCookie, Value: "tok"})
+	if rec.Code != http.StatusInternalServerError {
+		t.Fatalf("logout: %d", rec.Code)
+	}
+	if _, ok := a.data.Sessions[hashToken("tok")]; !ok {
+		t.Fatal("sesi harus dipulihkan bila logout gagal tersimpan")
+	}
+}
+
+func mustHash(t *testing.T, pw string) string {
+	t.Helper()
+	h, err := hashPassword(pw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return h
+}
+
+func TestLoginLockoutPerEmail(t *testing.T) {
+	a := newMemoryAuthService()
+	now := time.Now()
+	a.now = func() time.Time { return now }
+	h := newMuxWith(a)
+	post(h, "/api/auth/register", regBody)
+
+	bad := `{"email":"budi@example.com","password":"salah-salah"}`
+	for i := 0; i < loginFailLimit; i++ {
+		if rec := post(h, "/api/auth/login", bad); rec.Code != http.StatusUnauthorized {
+			t.Fatalf("percobaan %d: %d", i, rec.Code)
+		}
+	}
+	rec := post(h, "/api/auth/login", `{"email":"budi@example.com","password":"rahasia123"}`)
+	if rec.Code != http.StatusTooManyRequests || rec.Header().Get("Retry-After") == "" {
+		t.Fatalf("akun harus terkunci sementara: %d", rec.Code)
+	}
+	now = now.Add(16 * time.Minute)
+	if rec := post(h, "/api/auth/login", `{"email":"budi@example.com","password":"rahasia123"}`); rec.Code != http.StatusOK {
+		t.Fatalf("kunci harus berakhir: %d", rec.Code)
+	}
+}
+
+func TestLoginRateLimitPerIP(t *testing.T) {
+	h := newMux()
+	for i := 0; i < loginIPLimit; i++ {
+		// email berbeda agar yang diuji batas per IP, bukan kunci per email
+		body := `{"email":"u` + strings.Repeat("x", i) + `@example.com","password":"salah-salah"}`
+		if rec := post(h, "/api/auth/login", body); rec.Code != http.StatusUnauthorized {
+			t.Fatalf("percobaan %d: %d", i, rec.Code)
+		}
+	}
+	if rec := post(h, "/api/auth/login", `{"email":"lain@example.com","password":"x"}`); rec.Code != http.StatusTooManyRequests {
+		t.Fatalf("want 429, got %d", rec.Code)
+	}
+}
+
+func TestRegisterRateLimitPerIP(t *testing.T) {
+	h := newMux()
+	for i := 0; i < registerLimit; i++ {
+		post(h, "/api/auth/register", `{`)
+	}
+	if rec := post(h, "/api/auth/register", regBody); rec.Code != http.StatusTooManyRequests {
+		t.Fatalf("want 429, got %d", rec.Code)
+	}
+}
+
+func TestTrustProxyUsesForwardedIP(t *testing.T) {
+	a := newMemoryAuthService()
+	a.trustProxy = true
+	req := httptest.NewRequest(http.MethodPost, "/", nil)
+	req.RemoteAddr = "10.0.0.1:1234"
+	req.Header.Set("X-Forwarded-For", "6.6.6.6, 203.0.113.9")
+	if got := a.clientIP(req); got != "203.0.113.9" {
+		t.Fatalf("got %s", got)
+	}
+	a.trustProxy = false
+	if got := a.clientIP(req); got != "10.0.0.1" {
+		t.Fatalf("got %s", got)
+	}
+}
+
+func TestHashingBusyReturns503(t *testing.T) {
+	a := newMemoryAuthService()
+	a.hashSem = make(chan struct{}, 1)
+	a.hashWait = 10 * time.Millisecond
+	a.hashSem <- struct{}{} // slot terpakai
+	h := newMuxWith(a)
+	rec := post(h, "/api/auth/register", regBody)
+	if rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("register: want 503, got %d", rec.Code)
+	}
+	rec = post(h, "/api/auth/login", `{"email":"budi@example.com","password":"rahasia123"}`)
+	if rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("login: want 503, got %d", rec.Code)
+	}
+}
+
+func TestDuplicateRegisterSkipsHashing(t *testing.T) {
+	a := newMemoryAuthService()
+	h := newMuxWith(a)
+	post(h, "/api/auth/register", regBody)
+	a.hashSem = make(chan struct{}, 1)
+	a.hashSem <- struct{}{} // bila hashing dicoba, akan 503
+	if rec := post(h, "/api/auth/register", regBody); rec.Code != http.StatusConflict {
+		t.Fatalf("want 409 tanpa hashing, got %d", rec.Code)
+	}
+}
+
+func TestSessionsPerUserCapped(t *testing.T) {
+	a := newMemoryAuthService()
+	now := time.Now()
+	a.now = func() time.Time { return now }
+	h := newMuxWith(a)
+	post(h, "/api/auth/register", regBody)
+	var cookies []*http.Cookie
+	for i := 0; i < maxSessionsPerUser+2; i++ {
+		now = now.Add(time.Second)
+		cookies = append(cookies, sessionCookieOf(t, post(h, "/api/auth/login", `{"email":"budi@example.com","password":"rahasia123"}`)))
+	}
+	if len(a.data.Sessions) != maxSessionsPerUser {
+		t.Fatalf("sesi tersimpan %d, want %d", len(a.data.Sessions), maxSessionsPerUser)
+	}
+	if rec := me(h, cookies[0]); rec.Code != http.StatusUnauthorized {
+		t.Fatalf("sesi tertua harus dikeluarkan: %d", rec.Code)
+	}
+	if rec := me(h, cookies[len(cookies)-1]); rec.Code != http.StatusOK {
+		t.Fatalf("sesi terbaru harus berlaku: %d", rec.Code)
+	}
+}
+
+func TestInputHardening(t *testing.T) {
+	h := newMux()
+	cases := []struct{ name, body string }{
+		{"field tak dikenal", `{"email":"a@example.com","password":"rahasia123","admin":true}`},
+		{"data sisa", `{"email":"a@example.com","password":"rahasia123"} {"x":1}`},
+		{"karakter kontrol di nama", `{"email":"a@example.com","nama":"Bu\u0000di","password":"rahasia123"}`},
+		{"nama terlalu panjang", `{"email":"a@example.com","nama":"` + strings.Repeat("x", 101) + `","password":"rahasia123"}`},
+	}
+	for _, tc := range cases {
+		if rec := post(h, "/api/auth/register", tc.body); rec.Code != http.StatusBadRequest {
+			t.Errorf("%s: want 400 got %d", tc.name, rec.Code)
+		}
+	}
+	// 100 rune multibyte (>100 byte) harus diterima: batas dihitung dalam karakter
+	body := `{"email":"a@example.com","nama":"` + strings.Repeat("é", 100) + `","password":"rahasia123"}`
+	if rec := post(h, "/api/auth/register", body); rec.Code != http.StatusCreated {
+		t.Errorf("nama 100 karakter: want 201 got %d", rec.Code)
+	}
+	big := `{"email":"b@example.com","password":"` + strings.Repeat("x", maxBodyBytes) + `"}`
+	if rec := post(h, "/api/auth/register", big); rec.Code != http.StatusRequestEntityTooLarge {
+		t.Errorf("body besar: want 413 got %d", rec.Code)
+	}
+}
+
+func TestResponsesAreNoStoreAndForcedSecure(t *testing.T) {
+	a := newMemoryAuthService()
+	a.secureCookie = true
+	h := newMuxWith(a)
+	if rec := me(h); rec.Header().Get("Cache-Control") != "no-store" {
+		t.Fatalf("Cache-Control: %q", rec.Header().Get("Cache-Control"))
+	}
+	post(h, "/api/auth/register", regBody)
+	rec := post(h, "/api/auth/login", `{"email":"budi@example.com","password":"rahasia123"}`)
+	if c := sessionCookieOf(t, rec); !c.Secure {
+		t.Fatal("COOKIE_SECURE harus memaksa Secure")
 	}
 }
